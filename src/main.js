@@ -18,6 +18,7 @@ const gpc = require('./gpc.js');
 const { cleanUrl } = require('./cleanurl.js');
 const { kindsOf, originOf, createPerms } = require('./perms.js');
 const { createPasswords } = require('./passwords.js');
+const { createDuckMail } = require('./duckmail.js');
 
 let T; // 界面上的字, 跟着电脑的语言 (app 准备好以后才知道)
 
@@ -40,6 +41,9 @@ if (SHOT) {
   app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
   app.commandLine.appendSwitch('disable-renderer-backgrounding');
   app.commandLine.appendSwitch('disable-background-timer-throttling');
+  require('./shot-focus.js').install(); // 测试窗口待在后面, 不抢用户正在用的窗口和键盘
+  // 苹果电脑: 当成后台程序, 系统不会把它提到最前面 (刚打开时、弹确认框时都不会); 程序坞里也没有它的图标
+  if (process.platform === 'darwin') app.setActivationPolicy('prohibited');
 }
 
 // 挡第三方 Cookie: 在 A 网站上时, 嵌在里面的别家 (广告、统计) 不能存、不能读它自己的 Cookie, 就没法跨网站认出你。
@@ -70,6 +74,7 @@ let sessionStore; // 上次开着的标签 (session.json)
 let quitting = false;
 let perms; // 网站权限 (平常窗口的, 存盘)
 let pwds; // 存着的密码
+let duck; // DuckDuckGo 邮箱 (duckmail.js)
 
 const windows = new Map(); // 工具栏的 webContents 编号 -> 窗口 { win, tabs, active }
 let nextTabId = 1;
@@ -846,6 +851,7 @@ ipcMain.on('panel', (e, action, arg) => {
     }
   } else if (name === 'pwlist') {
     if (action === 'pick') pickPw(ctx, arg);
+    else if (action === 'duck') pickDuck(ctx, arg);
   } else if (name === 'perm') {
     if (action === 'allow' || action === 'block') answerPerm(ctx, action === 'allow');
   } else if (name === 'site') {
@@ -1480,18 +1486,20 @@ ipcMain.on('pw', (e, action, arg) => {
   } else if (action === 'focus') {
     clearTimeout(ctx.pwTimer);
     if (tab !== activeTab(ctx) || tab.full || Date.now() < (ctx.pwQuiet || 0)) return;
-    const list = pwds.forOrigin(origin);
-    if (!list.length) return hidePwList(ctx);
+    const list = arg?.login ? pwds.forOrigin(origin).slice(0, 8) : [];
+    // 登录了 DuckDuckGo 邮箱: 填邮箱的框列 Duck 地址 (存过账号的登录框只列账号, 注册的表单两样都列)
+    const duckRows = !!arg?.email && duck.signedIn() && (!list.length || !!arg?.signup);
+    if (!list.length && !duckRows) return hidePwList(ctx);
     const z = e.sender.getZoomFactor();
     const b = tab.view.getBounds();
     const w = ctx.win.getContentBounds().width;
-    const width = Math.round(Math.max(240, Math.min(360, (Number(arg?.width) || 0) * z)));
+    const width = Math.round(Math.max(duckRows ? 300 : 240, Math.min(360, (Number(arg?.width) || 0) * z)));
     const x = Math.round(Math.max(8, Math.min(w - width - 8, b.x + (Number(arg?.left) || 0) * z)));
     const y = Math.round(b.y + (Number(arg?.bottom) || 0) * z + 4);
     const p = panelOf(ctx, 'pwlist');
     ctx.pwFor = { tab, origin };
-    showPanel(ctx, p, { x, y, width, height: list.length * 44 + 14 });
-    tellPanel(p, { list: list.slice(0, 8) });
+    showPanel(ctx, p, { x, y, width, height: (list.length + (duckRows ? 2 : 0)) * 44 + 14 });
+    tellPanel(p, { list, duck: duckRows ? { personal: duck.personal() } : null });
   } else if (action === 'blur') {
     clearTimeout(ctx.pwTimer);
     ctx.pwTimer = setTimeout(() => {
@@ -1520,6 +1528,46 @@ function pickPw(ctx, id) {
   wc.focus();
   wc.send('pw-fill', { username: login.username, password: login.password });
 }
+
+// 点了 Duck 地址: 填进框里; 私密地址用掉先要好的那个, 再去要下一个
+async function pickDuck(ctx, which) {
+  const f = ctx.pwFor;
+  if (!f) return;
+  f.picking = true;
+  const wc = f.tab.view.webContents;
+  const address = which === 'private' ? await duck.takePrivate() : duck.personal();
+  if (ctx.pwFor === f) hidePwList(ctx);
+  if (!address || wc.isDestroyed() || originOf(wc.getURL()) !== f.origin) return;
+  ctx.pwQuiet = Date.now() + 800;
+  wc.focus();
+  wc.send('duck-fill', address);
+}
+
+// 它的网页 duckduckgo.com/email 上跟它说话 (page-preload.js 那一段): 只认那个网页的最外层, 无痕窗口不答应
+const isDuckPage = (url) => {
+  try {
+    const u = new URL(url);
+    return u.origin === 'https://duckduckgo.com' && u.pathname.startsWith('/email');
+  } catch {
+    return false;
+  }
+};
+ipcMain.handle('duck', async (e, action, arg) => {
+  const where = tabOfWc(e.sender);
+  if (!where || e.senderFrame !== e.sender.mainFrame || !isDuckPage(e.senderFrame.url)) return null;
+  if (where.ctx.private) return { off: true };
+  try {
+    if (action === 'state') return { userData: duck.userData() };
+    if (action === 'signIn') return (await duck.signIn(arg)) ? { userData: duck.userData() } : null;
+    if (action === 'signOut') {
+      duck.signOut();
+      return {};
+    }
+  } catch {
+    // 钥匙串打不开
+  }
+  return null;
+});
 
 function answerPw(ctx, save, arg) {
   const tab = activeTab(ctx);
@@ -1929,7 +1977,7 @@ app.whenReady().then(() => {
   if (SHOT) {
     adblock.useRules('/zhixin-test-ad.\n##.zhixin-test-banner'); // 测试不从网上拿名单, 用两条自己的规则
     // 测试时不真的去搜 (连着搜几次就要验证是不是机器人)
-    if (!process.env.BROWSER_SHOT_SEARCH) adblock.setCancelAlso((u) => /^https?:\/\/([^/]*\.)?duckduckgo\.com\//i.test(u));
+    if (!process.env.BROWSER_SHOT_SEARCH && !process.env.BROWSER_SHOT_DDGMAIL) adblock.setCancelAlso((u) => /^https?:\/\/([^/]*\.)?duckduckgo\.com\//i.test(u));
   } else {
     adblock.load(ud);
   }
@@ -1939,6 +1987,8 @@ app.whenReady().then(() => {
     ? { encrypt: (t) => Buffer.from('test:' + t), decrypt: (b) => b.toString().slice(5) }
     : { encrypt: (t) => safeStorage.encryptString(t), decrypt: (b) => safeStorage.decryptString(b) };
   pwds = createPasswords(jsonFile(path.join(ud, 'passwords.json'), {}), crypt);
+  const duckStore = jsonFile(path.join(ud, 'duckmail.json'), {}, 0);
+  duck = createDuckMail(duckStore, crypt, (u, o) => net.fetch(u, o));
   setupSession(session.defaultSession, perms);
   const histStore = jsonFile(path.join(ud, 'history.json'), {}, 3000);
   const markStore = jsonFile(path.join(ud, 'bookmarks.json'), {});
@@ -1951,6 +2001,7 @@ app.whenReady().then(() => {
     quitting = true;
   });
   app.on('will-quit', () => {
+    duckStore.flush();
     histStore.flush();
     markStore.flush();
     sessionStore.flush();
@@ -1973,7 +2024,7 @@ app.whenReady().then(() => {
       pageMenu, openFind, toggleDownloads, dl, activeTab,
       hist: () => hist, marks: () => marks, sessionData, restoreSession, saveSessionNow, panels: (c) => c.panels, bookmarksChanged,
       adblock, perms: () => perms, openPrivate, privateSes: () => privateSes, pwds: () => pwds, consent, fire,
-      isDefault,
+      isDefault, duck: () => duck,
     });
   }
 

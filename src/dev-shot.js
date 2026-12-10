@@ -29,6 +29,9 @@ module.exports = async function shoot(dir, ctx, f) {
   };
   const cap = async (name) => {
     const addr = await bar('addr.value');
+    // 等工具栏、网页、开着的小框都画好 (测试窗口在后面时, 刚改了大小的小框要慢一点才画出来)
+    const shown = Object.values(ctx.panels).filter((p) => p.shown).map((p) => p.view.webContents);
+    await Promise.all([win.webContents, f.pageOf(ctx), ...shown].map((w) => painted(w).catch(() => {})));
     const id = win.getMediaSourceId().split(':')[1];
     try {
       execFileSync('screencapture', ['-x', '-o', `-l${id}`, path.join(dir, name)], { stdio: 'ignore' });
@@ -38,6 +41,7 @@ module.exports = async function shoot(dir, ctx, f) {
       fs.writeFileSync(path.join(dir, name.replace('.png', '-page.png')), img.toPNG());
     }
     console.log(`${name}  第 ${where()}/${ctx.tabs.length} 个  地址栏: ${addr}`);
+    if (process.env.BROWSER_SHOT_QUICK === name) app.exit(0); // BROWSER_SHOT_QUICK=<截图名>: 截到这张就停 (只想跑前面一部分时用)
   };
   const key = async (keyCode, modifiers) => {
     win.webContents.focus();
@@ -45,6 +49,9 @@ module.exports = async function shoot(dir, ctx, f) {
     win.webContents.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
     await wait(400);
   };
+  // 等小框画好了再点 (电脑忙时刚换的内容还没画出来, 点下去会被丢掉)
+  const painted = (wc) => wc.executeJavaScript(
+    'new Promise((r) => { requestAnimationFrame(() => requestAnimationFrame(() => r(0))); setTimeout(() => r(0), 1000); })', true);
   // 在工具栏上按住鼠标拖 (从 a 拖到 b, 分几步走); 中途 mid() 截图用
   const mouseDrag = async (a, b, mid) => {
     const wc = win.webContents;
@@ -73,6 +80,22 @@ module.exports = async function shoot(dir, ctx, f) {
 
   win.on('close', () => console.log('窗口被关了'));
   app.on('before-quit', () => console.log('程序要退出'));
+
+  // BROWSER_SHOT_DDGMAIL=1: 只打开真的 DuckDuckGo 邮箱网页看它认不认知新 (不登录), 别的检查都不跑
+  if (process.env.BROWSER_SHOT_DDGMAIL) {
+    try {
+      win.showInactive();
+      f.go('https://duckduckgo.com/email/');
+      await settle();
+      await wait(5000);
+      console.log('网页上的字:', (await f.pageOf(ctx).executeJavaScript('document.body.innerText')).replace(/\s+/g, ' ').slice(0, 400));
+      await cap('ddg-email-real.png');
+    } catch (e) {
+      console.error('测试出错', e);
+    }
+    app.quit();
+    return;
+  }
 
   try {
     nativeTheme.themeSource = 'light'; // 前面的截图都用浅色, 后面专门截一张深色的
@@ -396,6 +419,7 @@ module.exports = async function shoot(dir, ctx, f) {
     let gone = '';
     const idx0 = cur.view.webContents.navigationHistory.getActiveIndex();
     cur.view.webContents.once('did-start-navigation', (e) => { gone = e.url; });
+    await painted(sp.view.webContents);
     sp.view.webContents.sendInputEvent({ type: 'mouseDown', x: pr[0], y: pr[1], button: 'left', clickCount: 1 });
     sp.view.webContents.sendInputEvent({ type: 'mouseUp', x: pr[0], y: pr[1], button: 'left', clickCount: 1 });
     await wait(500);
@@ -443,6 +467,7 @@ module.exports = async function shoot(dir, ctx, f) {
     const hpr = await sjs(`(() => { const r = document.querySelectorAll('.row')[${hIdx}].getBoundingClientRect(); return [Math.round(r.left + 40), Math.round(r.top + r.height / 2)]; })()`);
     let hgone = '';
     hwc.once('did-start-navigation', (e) => { hgone = e.url; });
+    await painted(sp.view.webContents);
     sp.view.webContents.sendInputEvent({ type: 'mouseDown', x: hpr[0], y: hpr[1], button: 'left', clickCount: 1 });
     sp.view.webContents.sendInputEvent({ type: 'mouseUp', x: hpr[0], y: hpr[1], button: 'left', clickCount: 1 });
     await wait(500);
@@ -1015,6 +1040,142 @@ module.exports = async function shoot(dir, ctx, f) {
       await wait(800);
     }
 
+    // ---- DuckDuckGo 邮箱: 假的它的邮箱网页和发地址的服务器 (不碰真的账号) ----
+    {
+      const { session: S, net } = require('electron');
+      const ses = S.defaultSession;
+      const duck = f.duck();
+      const auths = [];
+      let aliasN = 0;
+      const FAKE = `<!doctype html><meta charset=utf-8><title>假的 Duck 邮箱页</title><h1 id=s>等着</h1><button id=out>退出</button>
+<script>
+window.got = [];
+addEventListener('message', (e) => {
+  if (e.source !== window || !e.data) return;
+  got.push(Object.keys(e.data)[0]);
+  if (e.data.signMeIn) { s.textContent = '请登录'; setTimeout(() => postMessage({ addUserData: { userName: 'zhixintest', token: 'testtoken123', cohort: 'c' } }, location.origin), 200); }
+  if (e.data.deviceSignedIn) s.textContent = e.data.deviceSignedIn.value
+    ? '已登录 ' + e.data.deviceSignedIn.userData.userName + ' ' + (e.data.deviceSignedIn.userData.nextAlias || '') + (e.data.deviceSignedIn.shouldLog ? ' 刚登录' : '')
+    : '退出了';
+});
+setTimeout(() => { if (!got.length) s.textContent = '要装扩展'; }, 1500);
+out.onclick = () => postMessage({ removeUserData: true }, location.origin);
+</script>`;
+      const oldCancel = (u) => /^https?:\/\/([^/]*\.)?duckduckgo\.com\//i.test(u);
+      f.adblock.setCancelAlso((u) => oldCancel(u) && !/^https:\/\/(duckduckgo\.com\/email|quack\.duckduckgo\.com\/api\/email\/addresses)/.test(u));
+      const fake = (req) => {
+        const u = new URL(req.url);
+        if (u.hostname === 'duckduckgo.com' && u.pathname.startsWith('/email')) {
+          return new Response(FAKE, { headers: { 'content-type': 'text/html; charset=utf-8' } });
+        }
+        if (u.hostname === 'quack.duckduckgo.com' && u.pathname === '/api/email/addresses' && req.method === 'POST') {
+          auths.push(req.headers.get('authorization'));
+          return new Response(JSON.stringify({ address: 'zhixin-test-' + ++aliasN }), { headers: { 'content-type': 'application/json' } });
+        }
+        return net.fetch(req, { bypassCustomProtocolHandlers: true });
+      };
+      ses.protocol.handle('https', fake);
+      const pageText = (t = activeTabOf()) => pjs('document.getElementById("s").textContent', t);
+
+      f.openPrivate('about:blank');
+      await wait(300);
+      const pc = [...f.windows.values()].find((c) => c.private);
+      f.privateSes().protocol.handle('https', fake); // 无痕窗口是另一套 session, 假网页也要装上
+      pc.tabs[0].view.webContents.loadURL('https://duckduckgo.com/email/');
+      await settle(pc);
+      await wait(800);
+      check('无痕窗口里: 不跟它的网页说话 (网页说要装扩展)', (await pageText(pc.tabs[0]).catch(() => '')) === '要装扩展' && !duck.signedIn());
+      f.privateSes().protocol.unhandle('https');
+      pc.win.close();
+      await wait(600);
+
+      f.addTab(ctx, 'https://duckduckgo.com/email/');
+      await settle();
+      await wait(800);
+      check('在它网页上登录: 存下了, 先要好一个私密地址', duck.signedIn() && duck.personal() === 'zhixintest@duck.com'
+        && auths[0] === 'Bearer testtoken123' && (await pageText()) === '已登录 zhixintest zhixin-test-1 刚登录', await pageText());
+      await wait(300);
+      const saved = fs.readFileSync(path.join(dir, 'profile', 'duckmail.json'), 'utf8');
+      check('存在盘上的凭证不是原样', saved.includes('zhixintest') && !saved.includes('testtoken123'));
+      await cap('d1-duck-page.png');
+      f.commands.reload(ctx);
+      await settle();
+      await wait(500);
+      check('再打开它的网页: 直接是登录着的', (await pageText()) === '已登录 zhixintest zhixin-test-1');
+
+      // 别的网站上: 注册表单、登录表单、普通的框
+      const forms = http.createServer((req, res) => {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        if (req.url === '/signup') res.end('<title>注册</title><form><input type=email name=mail><input type=password autocomplete=new-password><input type=password></form>');
+        else if (req.url === '/login') res.end('<title>登录</title><form><input type=email name=mail><input type=password name=p><button>登录</button></form>');
+        else res.end('<title>订阅</title><input type=text name=newsletter-email placeholder="你的邮箱"><input type=text name=city>');
+      });
+      await new Promise((r) => forms.listen(0, '127.0.0.1', r));
+      const fb = `http://127.0.0.1:${forms.address().port}`;
+      const lp = () => f.panels(ctx).pwlist;
+      const rowsText = () => lp().view.webContents.executeJavaScript(`[...document.querySelectorAll('.acct')].map((r) => r.textContent)`);
+      const pickRow = (i) => lp().view.webContents.executeJavaScript(`document.querySelectorAll('.acct')[${i}].dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); 0`);
+      f.go(fb + '/signup');
+      await settle();
+      await clickIn(activeTabOf(), '[name=mail]');
+      await wait(600);
+      const rows = lp()?.shown ? await rowsText() : [];
+      check('注册表单的邮箱框: 列出两个 Duck 选项', rows.length === 2 && rows[0] === T.duckUse.replace('%s', 'zhixintest@duck.com') && rows[1] === T.duckNew, rows.join(' | '));
+      await cap('d2-duck-list.png');
+      await pickRow(0);
+      await wait(500);
+      check('点「用 Duck 地址」: 填进去', (await pjs('document.querySelector("[name=mail]").value')) === 'zhixintest@duck.com' && !lp().shown);
+      await pjs('document.querySelector("[name=mail]").value = ""; document.activeElement.blur(); 0');
+      await wait(900);
+      await clickIn(activeTabOf(), '[name=mail]');
+      await wait(600);
+      await pickRow(1);
+      await wait(700);
+      check('点「生成私密 Duck 地址」: 填先要好的那个, 再去要下一个', (await pjs('document.querySelector("[name=mail]").value')) === 'zhixin-test-1@duck.com'
+        && aliasN === 2 && duck.userData().nextAlias === 'zhixin-test-2');
+
+      f.go(fb + '/plain');
+      await settle();
+      await clickIn(activeTabOf(), '[name=newsletter-email]');
+      await wait(600);
+      check('不在表单里、名字带 email 的框也列', lp()?.shown && (await rowsText()).length === 2);
+      await clickIn(activeTabOf(), '[name=city]');
+      await wait(700);
+      check('不是填邮箱的框: 不列', !lp().shown);
+
+      f.pwds().save(fb, 'me@example.com', crypto.randomBytes(6).toString('hex'));
+      f.go(fb + '/login');
+      await settle();
+      await clickIn(activeTabOf(), '[name=mail]');
+      await wait(600);
+      check('存过账号的登录框: 只列账号', lp()?.shown && (await rowsText()).length === 1);
+      f.go(fb + '/signup');
+      await settle();
+      await clickIn(activeTabOf(), '[name=mail]');
+      await wait(600);
+      check('同一个网站的注册表单: 账号和 Duck 都列', lp()?.shown && (await rowsText()).length === 3);
+      await pjs('document.activeElement.blur(); 0');
+      await wait(600);
+
+      // 在它网页的设置里退出
+      f.go('https://duckduckgo.com/email/');
+      await settle();
+      await wait(500);
+      await pjs('document.getElementById("out").click(); 0');
+      await wait(600);
+      check('在它网页上退出: 什么都不留', !duck.signedIn() && (await pageText()) === '退出了'
+        && !fs.readFileSync(path.join(dir, 'profile', 'duckmail.json'), 'utf8').includes('zhixintest'));
+      f.go(fb + '/plain');
+      await settle();
+      await clickIn(activeTabOf(), '[name=newsletter-email]');
+      await wait(600);
+      check('退出以后: 邮箱框不列了', !lp()?.shown);
+
+      ses.protocol.unhandle('https');
+      f.adblock.setCancelAlso(oldCancel);
+      forms.close();
+    }
+
     // ---- 别的程序里点的链接、双击的网页文件在知新里开; 网页崩溃、卡住 ----
     {
       const { dialog } = require('electron');
@@ -1100,6 +1261,7 @@ module.exports = async function shoot(dir, ctx, f) {
       const realBox = dialog.showMessageBox;
       let asked = null;
       dialog.showMessageBox = async (_w, o) => { asked = o; return { response: 1 }; }; // 点「退出网页」
+      require('./shot-focus.js').release(wc); // 假装焦点用的开发者工具挂着时, 系统不报网页卡住
       wc.focus();
       wc.sendInputEvent({ type: 'keyDown', keyCode: 'A' });
       wc.sendInputEvent({ type: 'keyUp', keyCode: 'A' });
@@ -1138,6 +1300,7 @@ module.exports = async function shoot(dir, ctx, f) {
     // 一个一个关掉, 最后一个关了窗口也该关
     while (ctx.tabs.length > 1) f.closeTab(ctx, ctx.active);
     check('只剩 1 个标签', ctx.tabs.length === 1);
+    check('测试程序一次也没跑到最前面 (没抢用户的窗口)', require('./shot-focus.js').activated === 0);
     console.log(failed ? `有 ${failed} 处不对` : '全部对');
     f.closeTab(ctx, ctx.active);
     await wait(1000);

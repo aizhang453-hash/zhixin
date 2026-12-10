@@ -51,7 +51,7 @@ if (top && /^https?:$/.test(location.protocol)) {
     if (b && b.type === 'submit') capture();
   }, true);
 
-  // 点进登录框: 告诉主程序框的位置
+  // 点进登录框、填邮箱的框: 告诉主程序框的位置 (存过账号就列账号; 登录了 DuckDuckGo 邮箱, 填邮箱的框列 Duck 地址)
   let focused = null;
   const loginField = (el) => {
     if (!(el instanceof HTMLInputElement)) return false;
@@ -60,11 +60,21 @@ if (top && /^https?:$/.test(location.protocol)) {
     const pw = pwFields(el.form || document)[0];
     return !!pw && userFieldFor(pw) === el;
   };
+  const emailField = (el) => el instanceof HTMLInputElement && !el.readOnly && !el.disabled && (el.type === 'email'
+    || (el.type === 'text' && /e-?mail|邮箱|郵箱|電郵|电邮/i.test([el.name, el.id, el.autocomplete, el.placeholder, el.getAttribute('aria-label')].join(' '))));
+  // 注册的表单: 有两个密码框 (再输一次), 或者网页标明要新密码
+  const signupForm = (el) => {
+    const scope = el.form || document;
+    return pwFields(scope).length >= 2 || !!scope.querySelector('input[autocomplete~=new-password]');
+  };
   document.addEventListener('focusin', (e) => {
-    if (!loginField(e.target)) return;
-    focused = e.target;
+    const el = e.target;
+    const login = loginField(el);
+    const email = emailField(el);
+    if (!login && !email) return;
+    focused = el;
     const r = focused.getBoundingClientRect();
-    ipcRenderer.send('pw', 'focus', { left: r.left, bottom: r.bottom, width: r.width });
+    ipcRenderer.send('pw', 'focus', { left: r.left, bottom: r.bottom, width: r.width, login, email, signup: email && signupForm(el) });
   }, true);
   document.addEventListener('focusout', (e) => {
     if (e.target !== focused) return;
@@ -87,4 +97,45 @@ if (top && /^https?:$/.test(location.protocol)) {
     setValue(pw, d.password);
     sent = `${d.username}\n${d.password}`; // 填进去的再提交, 不用问存不存
   });
+  ipcRenderer.on('duck-fill', (_e, address) => {
+    if (focused && focused.isConnected && emailField(focused) && typeof address === 'string') setValue(focused, address);
+  });
+}
+
+// ---- DuckDuckGo 邮箱: 在它的网页 duckduckgo.com/email 上, 像它的扩展那样跟网页说话
+// (说法照它开源的 duckduckgo-autofill, Apache-2.0)。你在那里登录, 网页把 Duck 用户名和凭证交过来, 主程序加密存好;
+// 它的设置页里退出也走这里。无痕窗口里主程序不答应, 网页就照常说要装扩展。
+if (top && location.origin === 'https://duckduckgo.com' && location.pathname.startsWith('/email')) {
+  const tell = (m) => window.postMessage(m, window.origin);
+  const capabilities = { addUserData: true, getUserData: true, removeUserData: true };
+  let state = 'off'; // off 不管; waiting 等网页交凭证; in 登录着
+  const signedIn = (userData, shouldLog) => {
+    state = 'in';
+    tell({ deviceSignedIn: { value: true, shouldLog, userData, capabilities } });
+  };
+  window.addEventListener('message', async (e) => {
+    const m = e.data;
+    if (e.source !== window || e.origin !== window.origin || !m || typeof m !== 'object') return;
+    if (m.addUserData && state === 'waiting') {
+      const { userName, token, cohort } = m.addUserData;
+      const r = await ipcRenderer.invoke('duck', 'signIn', { userName, token, cohort });
+      if (r?.userData) signedIn(r.userData, true);
+    } else if (m.removeUserData && state === 'in') {
+      await ipcRenderer.invoke('duck', 'signOut');
+      state = 'waiting'; // 在这一页又登录也收
+      tell({ deviceSignedIn: { value: false } });
+    }
+  });
+  const start = async () => {
+    const s = await ipcRenderer.invoke('duck', 'state');
+    if (!s || s.off) return;
+    tell({ isApp: false });
+    if (s.userData) signedIn(s.userData, false);
+    else {
+      state = 'waiting';
+      tell({ signMeIn: true });
+    }
+  };
+  if (document.readyState === 'complete') start();
+  else window.addEventListener('load', start, { once: true });
 }

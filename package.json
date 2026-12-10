@@ -20,6 +20,7 @@
     "files": [
       "src/**/*",
       "!src/dev-shot.js",
+      "!src/shot-focus.js",
       "!node_modules/@duckduckgo/autoconsent/**/*",
       "!node_modules/@duckduckgo/autoconsent/**/.*",
       "!node_modules/@duckduckgo/autoconsent/**/.*/**",
