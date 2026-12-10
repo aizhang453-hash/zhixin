@@ -1,0 +1,1148 @@
+// 只在测试时用 (苹果电脑): BROWSER_SHOT=<文件夹> npm start
+// 自动走一遍: 首页、开几个标签、切换、拖动换位置、找回关掉的、分屏、很多标签、深色、找回关掉的窗口;
+// 每步截一张窗口的图放进那个文件夹, 然后退出。
+// 真的去 DuckDuckGo 搜只在 BROWSER_SHOT_SEARCH=1 时做 (连着搜几次就要验证是不是机器人)。
+const { app, nativeTheme, Menu } = require('electron');
+const http = require('node:http');
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+module.exports = async function shoot(dir, ctx, f) {
+  const { win } = ctx;
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const settle = async (c = ctx) => {
+    await wait(500);
+    for (let i = 0; i < 200 && c.tabs.some((t) => t.view.webContents.isLoading()); i++) await wait(100);
+    await wait(1200);
+  };
+  const activeTabOf = () => ctx.tabs.find((t) => t.id === ctx.active);
+  const where = () => ctx.tabs.indexOf(activeTabOf()) + 1;
+  const order = () => ctx.tabs.map((t) => t.id).join(',');
+  const urlOf = (t) => t.view.webContents.getURL().replace(/^file:.*\/ui\//, '');
+  const bar = (js) => win.webContents.executeJavaScript(js);
+  let failed = 0;
+  const check = (what, ok, extra = '') => {
+    if (!ok) failed++;
+    console.log(`  ${ok ? '对' : '错!'}  ${what} ${extra}`);
+  };
+  const cap = async (name) => {
+    const addr = await bar('addr.value');
+    const id = win.getMediaSourceId().split(':')[1];
+    try {
+      execFileSync('screencapture', ['-x', '-o', `-l${id}`, path.join(dir, name)], { stdio: 'ignore' });
+    } catch {
+      // 屏幕锁着或睡着时系统截不了窗口, 就只截网页那一块
+      const img = await f.pageOf(ctx).capturePage();
+      fs.writeFileSync(path.join(dir, name.replace('.png', '-page.png')), img.toPNG());
+    }
+    console.log(`${name}  第 ${where()}/${ctx.tabs.length} 个  地址栏: ${addr}`);
+  };
+  const key = async (keyCode, modifiers) => {
+    win.webContents.focus();
+    win.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
+    win.webContents.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
+    await wait(400);
+  };
+  // 在工具栏上按住鼠标拖 (从 a 拖到 b, 分几步走); 中途 mid() 截图用
+  const mouseDrag = async (a, b, mid) => {
+    const wc = win.webContents;
+    wc.sendInputEvent({ type: 'mouseDown', x: a[0], y: a[1], button: 'left', clickCount: 1 });
+    await wait(100);
+    const n = 12;
+    for (let i = 1; i <= n; i++) {
+      const x = Math.round(a[0] + ((b[0] - a[0]) * i) / n);
+      const y = Math.round(a[1] + ((b[1] - a[1]) * i) / n);
+      wc.sendInputEvent({ type: 'mouseMove', x, y, button: 'left', modifiers: ['leftButtonDown'] });
+      await wait(40);
+    }
+    if (mid) await mid();
+    wc.sendInputEvent({ type: 'mouseUp', x: b[0], y: b[1], button: 'left', clickCount: 1 });
+    await wait(600);
+  };
+  const hidePanelOf = (name) => {
+    const p = ctx.panels[name];
+    if (p?.shown) {
+      p.view.setVisible(false);
+      p.shown = false;
+    }
+  };
+  const tabBox = (id) => bar(`(() => { const r = document.querySelector('.tab[data-id="${id}"]').getBoundingClientRect();
+    return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2), Math.round(r.width)]; })()`);
+
+  win.on('close', () => console.log('窗口被关了'));
+  app.on('before-quit', () => console.log('程序要退出'));
+
+  try {
+    nativeTheme.themeSource = 'light'; // 前面的截图都用浅色, 后面专门截一张深色的
+    win.showInactive();
+    await settle();
+    await cap('1-home.png');
+
+    if (process.env.BROWSER_SHOT_SEARCH) {
+      await f.pageOf(ctx).executeJavaScript(`q.value = '国际象棋 规则'; f.requestSubmit()`);
+      await settle();
+      await cap('1b-search.png');
+    }
+
+    f.go('example.com');
+    await settle();
+    f.addTab(ctx);
+    await settle();
+    f.go('nosuchsite.invalid');
+    await settle();
+    f.addTab(ctx);
+    await settle();
+    await cap('2-three-tabs.png');
+
+    await key('Tab', ['control']);
+    check('Ctrl+Tab 到第 1 个', where() === 1);
+    await key('Tab', ['control', 'shift']);
+    check('Ctrl+Shift+Tab 到第 3 个', where() === 3);
+    await key('2', ['meta']);
+    check('Cmd+2 到第 2 个', where() === 2);
+
+    // ---- 拖动换位置: 把第 1 个拖到最后 ----
+    const [a, b, c] = ctx.tabs.map((t) => t.id);
+    const pa = await tabBox(a);
+    const pc = await tabBox(c);
+    await mouseDrag([pa[0], pa[1]], [pc[0] + 30, pc[1]], () => cap('3-dragging.png'));
+    check('拖完顺序', order() === [b, c, a].join(','), order());
+    check('拖的那个变成正在看的', ctx.active === a);
+    // 稍微动一下不算拖, 只是点
+    const pb = await tabBox(b);
+    await mouseDrag([pb[0], pb[1]], [pb[0] + 3, pb[1]]);
+    check('只动 3 点不换位置', order() === [b, c, a].join(',') && ctx.active === b);
+
+    // 网页里点 target=_blank 的链接: 在它右边开新标签
+    f.selectTab(ctx, a);
+    await wait(300);
+    await f.pageOf(ctx).executeJavaScript(
+      `const x = document.createElement('a'); x.href = 'https://example.org/'; x.target = '_blank'; document.body.append(x); x.click();`);
+    await settle();
+    check('链接开在右边的新标签', ctx.tabs.length === 4 && where() === 4 && urlOf(ctx.tabs[3]) === 'https://example.org/');
+
+    // ---- 找回关掉的标签 (带着后退记录) ----
+    f.go('example.com');
+    await settle();
+    const before = order().split(',').slice(0, 3).join(',');
+    f.closeTab(ctx, ctx.active);
+    await wait(500);
+    check('关掉后剩 3 个', ctx.tabs.length === 3);
+    f.reopenClosed();
+    await settle();
+    const back = ctx.tabs[3] && ctx.tabs[3].view.webContents.navigationHistory.canGoBack();
+    check('找回来放回原处、网址对、能后退', ctx.tabs.length === 4 && order().startsWith(before)
+      && urlOf(ctx.tabs[3]) === 'https://example.com/' && back && where() === 4, urlOf(ctx.tabs[3] || ctx.tabs[0]));
+    f.commands.back(ctx);
+    await settle();
+    check('后退到原来的 example.org', urlOf(activeTabOf()) === 'https://example.org/');
+
+    // ---- 网页右键菜单 ----
+    const T = require('./ui/strings.js')(app.getLocale(), process.platform);
+    const cur = activeTabOf();
+    const P = (o) => ({
+      x: 10, y: 10, linkURL: '', srcURL: '', mediaType: 'none', isEditable: false, selectionText: '',
+      misspelledWord: '', dictionarySuggestions: [], frame: null,
+      editFlags: { canCut: true, canCopy: true, canPaste: true, canSelectAll: true }, ...o,
+    });
+    const menuOf = (o) => f.pageMenu(ctx, cur, P(o));
+    const labels = (o) => menuOf(o).map((i) => i.label || '—').join(' | ');
+    const m = T.menu;
+    check('右键空白处', labels({}) === [T.back, T.fwd, T.reload, '—', T.print].join(' | '), labels({}));
+    check('右键链接', labels({ linkURL: 'https://example.com/a' }) === [T.openLinkTab, T.openLinkPrivate, T.copyLink].join(' | '));
+    check('右键图片', labels({ mediaType: 'image', srcURL: 'https://example.com/a.png' })
+      === [T.openImageTab, T.saveImage, T.copyImage, T.copyImageLink].join(' | '));
+    check('右键选中的字', labels({ selectionText: '  国际象棋\n规则 ' }) === [m.copy, T.searchFor.replace('%s', '国际象棋 规则')].join(' | '),
+      labels({ selectionText: '  国际象棋\n规则 ' }));
+    const edit = menuOf({ isEditable: true, editFlags: { canCut: false, canCopy: false, canPaste: true, canSelectAll: true } });
+    check('右键输入框', edit.map((i) => i.label).join(' | ') === [m.cut, m.copy, m.paste, m.selectAll].join(' | ')
+      && edit.map((i) => i.enabled).join() === 'false,false,true,true');
+    const n0 = ctx.tabs.length;
+    menuOf({ linkURL: 'https://example.com/' })[0].click();
+    await settle();
+    const opened = ctx.tabs[ctx.tabs.indexOf(cur) + 1];
+    check('在新标签页中打开链接: 开在右边、不跳过去', ctx.tabs.length === n0 + 1 && urlOf(opened) === 'https://example.com/' && ctx.active === cur.id);
+    f.closeTab(ctx, opened.id);
+    f.closed.pop(); // 这个是测试开的, 别留在找回列表里
+
+    // ---- 在网页里找字 ----
+    f.openFind(ctx);
+    await wait(1500);
+    const fb = ctx.panels.findbar;
+    const fjs = (js) => fb.view.webContents.executeJavaScript(js);
+    check('找字的框出来了', !!fb && fb.shown);
+    await fjs(`q.value = 'domain'; q.dispatchEvent(new Event('input'))`);
+    await wait(800);
+    check('找到了', cur.find.matches >= 2 && cur.find.ordinal === 1, `${cur.find.ordinal}/${cur.find.matches}`);
+    await fjs(`q.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))`);
+    await wait(600);
+    check('回车找下一个, 框里写 2/几', cur.find.ordinal === 2 && (await fjs('count.textContent')) === `2/${cur.find.matches}`);
+    await cap('3c-find.png');
+    f.selectTab(ctx, ctx.tabs[0].id);
+    await wait(400);
+    check('换个标签框收起来', !fb.shown);
+    f.selectTab(ctx, cur.id);
+    await wait(400);
+    check('换回来框还在、字还在', fb.shown && (await fjs('q.value')) === 'domain');
+    await fjs(`q.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`);
+    await wait(500);
+    check('Esc 关掉', !cur.find && !fb.shown);
+
+    // ---- 放大缩小 ----
+    const zoomText = () => bar(`document.getElementById('zoom').hidden ? '' : document.getElementById('zoom').textContent`);
+    f.commands.zoomIn(ctx);
+    f.commands.zoomIn(ctx);
+    await wait(500);
+    check('放大两档是 125%, 地址栏右边显示', Math.abs(cur.view.webContents.getZoomFactor() - 1.25) < 0.01 && (await zoomText()) === '125%');
+    await cap('3d-zoom.png');
+    f.commands.zoomOut(ctx);
+    await wait(300);
+    check('缩小一档 110%', (await zoomText()) === '110%');
+    f.commands.actualSize(ctx);
+    await wait(300);
+    check('实际大小, 比例不显示了', cur.view.webContents.getZoomFactor() === 1 && (await zoomText()) === '');
+
+    // ---- 下载 (本机临时开一个慢慢给文件的小网站) ----
+    const big = Buffer.alloc(3 * 1024 * 1024, 120);
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': big.length,
+        'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent('测试文件.bin')}`,
+      });
+      let i = 0;
+      const tick = () => {
+        if (res.destroyed) return;
+        if (i >= big.length) return res.end();
+        res.write(big.subarray(i, i + 64 * 1024));
+        i += 64 * 1024;
+        setTimeout(tick, 40);
+      };
+      tick();
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const durl = `http://127.0.0.1:${server.address().port}/f`;
+    check('下载按钮一开始没有', (await bar(`document.getElementById('dl').hidden`)) === true);
+    cur.view.webContents.downloadURL(durl);
+    await wait(800);
+    const sum = f.dl.summary();
+    check('正在下载、有进度', sum.active === 1 && sum.progress > 0 && sum.progress < 1, JSON.stringify(sum));
+    const right = await bar(`document.getElementById('dl').hidden ? 0 : Math.round(document.getElementById('dl').getBoundingClientRect().right)`);
+    check('下载按钮出来了', right > 0);
+    f.toggleDownloads(ctx, right);
+    await wait(500);
+    await cap('3e-downloading.png');
+    for (let i = 0; i < 60 && f.dl.summary().active; i++) await wait(100);
+    const [d0] = f.dl.items();
+    check('下载完了, 文件在下载文件夹里', d0.state === 'completed' && d0.name === '测试文件.bin'
+      && fs.statSync(path.join(dir, 'downloads', '测试文件.bin')).size === big.length, JSON.stringify(d0));
+    await wait(400);
+    await cap('3f-downloaded.png');
+    cur.view.webContents.downloadURL(durl);
+    await wait(600);
+    const dp = ctx.panels.downloads;
+    await dp.view.webContents.executeJavaScript(`document.querySelector('.item.going button').click()`);
+    await wait(800);
+    const [d1] = f.dl.items();
+    check('同名的第二个叫 (1)、点叉取消了', d1.name === '测试文件 (1).bin' && d1.state === 'cancelled', JSON.stringify(d1));
+    check('列表里两行', (await dp.view.webContents.executeJavaScript(`document.querySelectorAll('.item').length`)) === 2);
+    await dp.view.webContents.executeJavaScript(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`);
+    await wait(300);
+    check('Esc 收起下载列表', !dp.shown);
+    server.close();
+
+    // ---- 打印 (真打印会弹系统的打印框, 这里只看菜单) ----
+    const printItem = Menu.getApplicationMenu().items.flatMap((x) => x.submenu?.items || []).find((i) => i.label === T.print);
+    check('文件菜单里有打印 Cmd+P', !!printItem && printItem.accelerator === 'CmdOrCtrl+P');
+
+    // ---- 历史记录 ----
+    const H = f.hist();
+    const vis = () => H.all().map((v) => v.url);
+    check('历史记录记下了 example.com、example.org', vis().includes('https://example.com/') && vis().includes('https://example.org/'));
+    check('打不开的网址没记', !vis().some((u) => u.includes('nosuchsite')), JSON.stringify(vis()));
+    check('标题也记下了', H.all().find((v) => v.url === 'https://example.com/')?.title === 'Example Domain');
+    const nTabs = ctx.tabs.length;
+    f.commands.history(ctx);
+    await settle();
+    const hp = activeTabOf();
+    const hjs = (js) => hp.view.webContents.executeJavaScript(js);
+    check('历史记录页开在新标签, 地址栏空着', urlOf(hp) === 'history.html' && (await bar('addr.value')) === '' && ctx.tabs.length === nTabs + 1);
+    const nRows = await hjs(`document.querySelectorAll('.row').length`);
+    check('历史记录页列出来了', nRows === H.all().length && nRows >= 3, `${nRows} 行`);
+    await cap('h1-history.png');
+    await hjs(`q.value = 'org'; q.dispatchEvent(new Event('input'))`);
+    await wait(700);
+    const hosts = await hjs(`[...document.querySelectorAll('.row .host')].map((e) => e.textContent)`);
+    check('搜 org 只剩 example.org 的', hosts.length >= 1 && hosts.every((h) => h === 'example.org'), JSON.stringify(hosts));
+    const n0h = H.all().length;
+    await hjs(`document.querySelector('.row .x').click()`);
+    await wait(500);
+    check('删了一条', H.all().length === n0h - 1 && (await hjs(`document.querySelectorAll('.row').length`)) === hosts.length - 1);
+    f.selectTab(ctx, cur.id);
+    f.commands.history(ctx);
+    await wait(300);
+    check('再开历史记录: 跳到开着的那个, 不另开', ctx.active === hp.id && ctx.tabs.length === nTabs + 1);
+    f.closeTab(ctx, hp.id);
+    f.closed.pop();
+    f.selectTab(ctx, cur.id);
+    await wait(300);
+
+    // ---- 书签 ----
+    const M = f.marks();
+    const viewY = () => cur.view.getBounds().y;
+    check('还没书签时没有书签栏', (await bar(`document.getElementById('bmbar').hidden`)) && viewY() === 82);
+    check('网页上有星星', await bar(`!document.getElementById('star').hidden`));
+    await bar(`document.getElementById('star').click()`);
+    await wait(1200);
+    const bp = f.panels(ctx).bookmark;
+    check('点星星加了书签、弹出小框', M.list().length === 1 && M.list()[0].url === 'https://example.org/' && bp?.shown);
+    check('书签栏出来了, 网页往下挪了 30', viewY() === 112, viewY());
+    await cap('b1-bookmark-added.png');
+    await bp.view.webContents.executeJavaScript(`name.value = '例子'; name.dispatchEvent(new Event('input')); document.getElementById('f').requestSubmit()`);
+    await wait(600);
+    check('改名字、完成', !bp.shown && M.list()[0].title === '例子', M.list()[0].title);
+    check('星星变蓝', await bar(`document.getElementById('star').classList.contains('on')`));
+    const bmText = () => bar(`[...document.querySelectorAll('#bmlist .bm')].map((e) => e.textContent).join('|')`);
+    check('书签栏上有它', (await bmText()) === '例子');
+    M.add('https://example.com/', 'Example Domain');
+    f.bookmarksChanged();
+    await wait(400);
+    // 点书签栏上的「Example Domain」: 在这个标签打开
+    const bmBox = (i) => bar(`(() => { const r = document.querySelectorAll('#bmlist .bm')[${i}].getBoundingClientRect();
+      return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)]; })()`);
+    const [bx, by] = await bmBox(1);
+    win.webContents.sendInputEvent({ type: 'mouseDown', x: bx, y: by, button: 'left', clickCount: 1 });
+    win.webContents.sendInputEvent({ type: 'mouseUp', x: bx, y: by, button: 'left', clickCount: 1 });
+    await settle();
+    check('点书签栏上的书签, 在这个标签打开', urlOf(cur) === 'https://example.com/', urlOf(cur));
+    // 拖着换顺序
+    await mouseDrag(await bmBox(1), [(await bmBox(0))[0] - 30, by]);
+    check('书签栏上拖着换顺序', M.list().map((b) => b.title).join('|') === 'Example Domain|例子' && (await bmText()) === 'Example Domain|例子',
+      M.list().map((b) => b.title).join('|'));
+    // 很多书签放不下
+    const extra = [];
+    for (let i = 1; i <= 25; i++) extra.push(M.add(`https://example.net/${i}`, `第 ${i} 个很长很长的书签名字`).id);
+    f.bookmarksChanged();
+    await wait(500);
+    const cut = await bar(`document.querySelectorAll('#bmlist .bm.cut').length`);
+    check('放不下的收进 »', cut > 0 && (await bar(`!document.getElementById('bmmore').hidden`)), `${cut} 个`);
+    await cap('b2-bookmarks-bar.png');
+    for (const id of extra) M.remove(id);
+    f.bookmarksChanged();
+    await wait(300);
+    // 书签管理页
+    f.commands.bookmarks(ctx);
+    await settle();
+    const mp = activeTabOf();
+    const mjs = (js) => mp.view.webContents.executeJavaScript(js);
+    check('书签管理页列出两个', urlOf(mp) === 'bookmarks.html' && (await mjs(`document.querySelectorAll('.row').length`)) === 2);
+    await mjs(`document.querySelector('.row button').click()`);
+    await wait(300);
+    await mjs(`(() => { const f = document.querySelector('form.edit'); const [n, u] = f.querySelectorAll('input');
+      n.value = '例子网站'; u.value = 'https://example.com/?a=1'; f.requestSubmit(); })()`);
+    await wait(600);
+    check('在管理页改名字和网址', M.list()[0].title === '例子网站' && M.list()[0].url === 'https://example.com/?a=1'
+      && (await mjs(`document.querySelector('.row .title').textContent`)) === '例子网站' && (await bmText()) === '例子网站|例子');
+    await cap('b3-manager.png');
+    await mjs(`document.querySelectorAll('.row')[0].querySelectorAll('button')[1].click()`);
+    await wait(600);
+    check('在管理页删掉', M.list().length === 1 && (await mjs(`document.querySelectorAll('.row').length`)) === 1);
+    f.closeTab(ctx, mp.id);
+    f.closed.pop();
+    f.selectTab(ctx, cur.id);
+    // 书签栏能关掉
+    const bmItem = Menu.getApplicationMenu().getMenuItemById('bmbar');
+    bmItem.click();
+    await wait(400);
+    check('关掉书签栏, 网页挪回去', !M.bar && viewY() === 82 && (await bar(`document.getElementById('bmbar').hidden`)));
+    bmItem.click();
+    await wait(400);
+    check('再打开书签栏', M.bar && viewY() === 112);
+    // 加过书签的网页再点星星: 能删掉
+    f.go('example.org');
+    await settle();
+    await bar(`document.getElementById('star').click()`);
+    await wait(800);
+    check('加过的再点星星, 小框写「修改书签」', bp.shown && (await bp.view.webContents.executeJavaScript('head.textContent')) === T.editBookmark);
+    await bp.view.webContents.executeJavaScript(`document.getElementById('remove').click()`);
+    await wait(600);
+    check('删掉书签, 书签栏没了', !M.list().length && viewY() === 82 && !(await bar(`document.getElementById('star').classList.contains('on')`)));
+
+    // ---- 地址栏提示 ----
+    await bar(`addr.focus(); addr.value = 'exa'; addr.dispatchEvent(new Event('input'))`);
+    await wait(900);
+    const sp = f.panels(ctx).suggest;
+    const sjs = (js) => sp.view.webContents.executeJavaScript(js);
+    const sugRows = () => sjs(`[...document.querySelectorAll('.row')].map((r) => r.className.replace('row ', '').replace(' sel', '') + ':'
+      + r.querySelector('.main').textContent.replace(r.querySelector('.sub')?.textContent || '', ''))`);
+    const rows = await sugRows();
+    check('打 exa: 第一行搜 exa, 下面只有搜索建议, 不列打开过的网页', sp?.shown
+      && JSON.stringify(rows) === JSON.stringify(['search:exa', 'search:exa 规则', 'search:exa 在线']), JSON.stringify(rows));
+    check('搜索建议也来了 (测试时是假的)', (await sjs(`[...document.querySelectorAll('.row b')].map((b) => b.textContent).join('|')`)) === ' 规则| 在线');
+    await cap('s1-suggest.png');
+    await key('Down');
+    const filled = await bar('addr.value');
+    check('下键选第二行, 地址栏换成它', filled === 'exa 规则', filled);
+    check('提示里第二行亮着', (await sjs(`document.querySelectorAll('.row')[1].classList.contains('sel')`)));
+    await key('Escape');
+    await wait(300);
+    check('Esc 收起提示、地址栏回到打的字', !sp.shown && (await bar('addr.value')) === 'exa');
+    await bar(`addr.value = 'exam'; addr.dispatchEvent(new Event('input'))`);
+    await wait(900);
+    const pickIdx = (await sugRows()).findIndex((r) => r.startsWith('search:exam 规则'));
+    const pr = await sjs(`(() => { const r = document.querySelectorAll('.row')[${pickIdx}].getBoundingClientRect(); return [Math.round(r.left + 40), Math.round(r.top + r.height / 2)]; })()`);
+    let gone = '';
+    const idx0 = cur.view.webContents.navigationHistory.getActiveIndex();
+    cur.view.webContents.once('did-start-navigation', (e) => { gone = e.url; });
+    sp.view.webContents.sendInputEvent({ type: 'mouseDown', x: pr[0], y: pr[1], button: 'left', clickCount: 1 });
+    sp.view.webContents.sendInputEvent({ type: 'mouseUp', x: pr[0], y: pr[1], button: 'left', clickCount: 1 });
+    await wait(500);
+    check('点提示里的一行就去 DuckDuckGo 搜它', pickIdx > 0 && !sp.shown && gone.startsWith('https://duckduckgo.com/?q=')
+      && decodeURIComponent(gone).includes('exam 规则'),
+      `${gone} 第 ${pickIdx} 行 ${JSON.stringify(pr)} 提示还开着: ${sp.shown}`);
+    await settle();
+    cur.view.webContents.navigationHistory.goToIndex(idx0); // 回到点之前那一页 (测试时那次搜索被挡掉了)
+    await settle();
+
+    // ---- 新标签页中间的搜索框: 也有一样的提示, 列在那个框下面 ----
+    const homeTab = f.addTab(ctx);
+    f.selectTab(ctx, homeTab.id);
+    await settle();
+    const hwc = homeTab.view.webContents;
+    const homeJs = (js) => hwc.executeJavaScript(js, true);
+    const hkey = async (keyCode) => {
+      hwc.sendInputEvent({ type: 'keyDown', keyCode });
+      hwc.sendInputEvent({ type: 'keyUp', keyCode });
+      await wait(250);
+    };
+    hwc.focus();
+    await homeJs(`q.focus(); q.value = 'exa'; q.dispatchEvent(new Event('input')); 0`);
+    await wait(900);
+    const hrows = await sugRows();
+    check('中间的框打 exa: 只列搜索建议', sp.shown
+      && JSON.stringify(hrows) === JSON.stringify(['search:exa', 'search:exa 规则', 'search:exa 在线']), JSON.stringify(hrows));
+    const hb = homeTab.view.getBounds();
+    const qr = await homeJs(`(() => { const r = q.getBoundingClientRect(); return [r.left, r.bottom, r.width]; })()`);
+    const sugBox = sp.view.getBounds();
+    check('提示就在中间那个框下面, 一样宽', Math.abs(sugBox.x - Math.round(hb.x + qr[0])) <= 1 && Math.abs(sugBox.y - Math.round(hb.y + qr[1] + 4)) <= 1
+      && Math.abs(sugBox.width - Math.round(qr[2])) <= 1, JSON.stringify({ sugBox, hb, qr }));
+    check('打字时中间的框一直有焦点', (await homeJs('document.activeElement === q && document.hasFocus()')) === true);
+    await cap('s2-home-suggest.png');
+    await hkey('Down');
+    const hfilled = await homeJs('q.value');
+    check('下键选第二行, 中间的框换成它', hfilled === 'exa 规则'
+      && (await sjs(`document.querySelectorAll('.row')[1].classList.contains('sel')`)), hfilled);
+    await hkey('Escape');
+    await wait(200);
+    check('Esc 收起提示、框里回到打的字', !sp.shown && (await homeJs('q.value')) === 'exa');
+    await homeJs(`q.value = 'exam'; q.dispatchEvent(new Event('input')); 0`);
+    await wait(900);
+    const hIdx = (await sugRows()).findIndex((r) => r.startsWith('search:exam 规则'));
+    const hpr = await sjs(`(() => { const r = document.querySelectorAll('.row')[${hIdx}].getBoundingClientRect(); return [Math.round(r.left + 40), Math.round(r.top + r.height / 2)]; })()`);
+    let hgone = '';
+    hwc.once('did-start-navigation', (e) => { hgone = e.url; });
+    sp.view.webContents.sendInputEvent({ type: 'mouseDown', x: hpr[0], y: hpr[1], button: 'left', clickCount: 1 });
+    sp.view.webContents.sendInputEvent({ type: 'mouseUp', x: hpr[0], y: hpr[1], button: 'left', clickCount: 1 });
+    await wait(500);
+    check('点一行就在这个标签里搜它', hIdx > 0 && !sp.shown && hgone.startsWith('https://duckduckgo.com/?q=') && decodeURIComponent(hgone).includes('exam 规则'),
+      `${hgone} 第 ${hIdx} 行`);
+    await settle();
+    f.closeTab(ctx, homeTab.id);
+    await settle();
+    // 地址栏的提示还是好的 (换回来给地址栏用)
+    await bar(`addr.focus(); addr.value = 'exa'; addr.dispatchEvent(new Event('input'))`);
+    await wait(700);
+    const tbBox = await bar(`(() => { const r = addr.getBoundingClientRect(); return [r.left, r.bottom]; })()`);
+    check('地址栏再打字: 提示回到地址栏下面', sp.shown && Math.abs(sp.view.getBounds().y - Math.round(tbBox[1] + 4)) <= 1, JSON.stringify([sp.view.getBounds(), tbBox]));
+    check('地址栏也不列打开过的网页', !(await sugRows()).some((r) => r.startsWith('history:') || r.startsWith('bookmark:')));
+    await key('Escape');
+    await bar('addr.blur()');
+    await wait(300);
+
+    // ---- 分屏 ----
+    // 正在看第 4 个; 右键第 1 个选分屏: 两个并排
+    const t1 = ctx.tabs[0];
+    const t4 = ctx.tabs[3];
+    f.splitTab(ctx, t1);
+    await settle();
+    check('分屏: 两个挨着、正在看点的那个', t4.pair === t1.id && t1.pair === t4.id
+      && ctx.tabs.indexOf(t1) === ctx.tabs.indexOf(t4) + 1 && ctx.active === t1.id, order());
+    check('两个网页都显示', ctx.tabs.filter((t) => t.view.getVisible()).length === 2
+      && t1.view.getVisible() && t4.view.getVisible());
+    await cap('4-split.png');
+
+    // 点另一边: 地址栏改管那一边
+    t4.view.webContents.focus();
+    await wait(500);
+    check('点了左边, 地址栏跟着变', ctx.active === t4.id && (await bar('addr.value')) === 'example.org');
+
+    // 拖中间那条缝
+    const d = await bar(`(() => { const r = divider.getBoundingClientRect(); return [Math.round(r.left + r.width / 2), Math.round(r.top + 200)]; })()`);
+    const w0 = t4.view.getBounds().width;
+    await mouseDrag(d, [d[0] - 250, d[1]]);
+    const w1 = t4.view.getBounds().width;
+    check('拖缝以后左边窄了 250 左右', Math.abs(w0 - w1 - 250) < 12, `${w0} -> ${w1}`);
+    await cap('5-split-resized.png');
+
+    f.swapSides(ctx, t4);
+    await wait(500);
+    check('左右对调', ctx.tabs.indexOf(t1) < ctx.tabs.indexOf(t4) && t1.view.getBounds().x < t4.view.getBounds().x);
+
+    // 切到别的标签: 分屏的两个都藏起来, 标签上还连着
+    const other = ctx.tabs.find((t) => !t.pair);
+    f.selectTab(ctx, other.id);
+    await wait(500);
+    check('切走以后只显示一个', ctx.tabs.filter((t) => t.view.getVisible()).length === 1);
+    await cap('6-split-hidden.png');
+    // 拖分屏的那一组到最前面
+    const p1 = await tabBox(t1.id);
+    await mouseDrag([p1[0], p1[1]], [20, p1[1]]);
+    check('分屏的两个一起拖到最前', ctx.tabs[0] === t1 && ctx.tabs[1] === t4, order());
+
+    // 正在看的标签自己选分屏: 右边开个新标签页, 列出已经开着、还没分屏的标签, 点一个放进来
+    f.addTab(ctx, 'https://example.org/', { background: true });
+    f.addTab(ctx, 'https://example.com/', { background: true });
+    await settle();
+    const lone = ctx.tabs[2];
+    f.selectTab(ctx, lone.id);
+    await wait(300);
+    f.splitTab(ctx, lone);
+    await settle();
+    const fresh = ctx.tabs[3];
+    check('自己分屏: 右边开新标签页', fresh && fresh.pair === lone.id && ctx.active === fresh.id && urlOf(fresh) === 'home.html');
+    const want = ctx.tabs.filter((t) => !t.pair).map((t) => String(t.id));
+    const listed = await fresh.view.webContents.executeJavaScript(
+      `[...document.querySelectorAll('#pick-list button')].map(b => b.querySelector('.title').textContent)`);
+    check('列出没分屏的标签', listed.length === want.length && listed.length === 3, JSON.stringify(listed));
+    await cap('7-pick.png');
+    const chosen = ctx.tabs[ctx.tabs.length - 1];
+    await fresh.view.webContents.executeJavaScript(`document.querySelectorAll('#pick-list button')[${want.length - 1}].click()`);
+    await wait(800);
+    check('点了一个, 它跟原来的并排', lone.pair === chosen.id && chosen.pair === lone.id && ctx.active === chosen.id
+      && !ctx.tabs.includes(fresh) && ctx.tabs.indexOf(chosen) === ctx.tabs.indexOf(lone) + 1, order());
+    check('两个都显示', lone.view.getVisible() && chosen.view.getVisible());
+    await cap('7b-picked.png');
+
+    // ---- 记下开着的标签, 下次打开照着开 ----
+    f.saveSessionNow();
+    const sess = JSON.parse(fs.readFileSync(path.join(dir, 'profile', 'session.json'), 'utf8'));
+    check('记下了开着的标签', sess.windows.length === 1 && sess.windows[0].tabs.length === ctx.tabs.length
+      && sess.windows[0].pairs.length * 2 === ctx.tabs.filter((t) => t.pair).length, JSON.stringify(sess.windows.map((w) => [w.tabs.length, w.pairs])));
+    const visits0 = f.hist().all().length;
+    const [rc] = f.restoreSession(sess);
+    await settle(rc);
+    const noCode = (t) => urlOf(t).replace(/code=-?\d+&/, ''); // 打不开的网页, 两次的错误编号可能不一样 (网络切换)
+    const same = rc.tabs.map(noCode).join(' ') === ctx.tabs.map(noCode).join(' ');
+    check('照着记下的开出来: 标签、正在看的、分屏都一样', same && rc.tabs.indexOf(rc.tabs.find((t) => t.id === rc.active)) === ctx.tabs.indexOf(activeTabOf())
+      && rc.tabs.filter((t) => t.pair).length === ctx.tabs.filter((t) => t.pair).length,
+    `\n      原来 ${ctx.tabs.map(urlOf).join(' ')} 第 ${ctx.tabs.indexOf(activeTabOf())} 个\n      开出 ${rc.tabs.map(urlOf).join(' ')} 第 ${rc.tabs.indexOf(rc.tabs.find((t) => t.id === rc.active))} 个`);
+    check('后退记录也在', rc.tabs.some((t) => t.view.webContents.navigationHistory.canGoBack()));
+    check('开出来的不算新的历史记录', f.hist().all().length === visits0, `${visits0} -> ${f.hist().all().length}`);
+    await cap('7c-restored.png');
+    rc.win.close();
+    await wait(500);
+    f.closed.pop();
+    // 关掉分屏的一边: 另一边变回普通标签
+    f.closeTab(ctx, chosen.id);
+    await wait(500);
+    check('关掉一边, 另一边留着', !lone.pair && ctx.active === lone.id && lone.view.getVisible());
+    f.unsplit(ctx, t1);
+    await wait(300);
+    check('取消分屏', !t1.pair && !t4.pair);
+
+    // ---- 拦截广告 (测试时用两条自己的规则: 网址里有 zhixin-test-ad. 的不让拿, class 是 zhixin-test-banner 的藏起来) ----
+    const siteLog = []; // 测试网站收到的每个请求 (看带没带 Cookie、GPC, 网址里有没有跟踪尾巴)
+    const site = http.createServer((req, res) => {
+      const u = req.url.split('?')[0];
+      siteLog.push({ url: req.url, cookie: req.headers.cookie || '', gpc: req.headers['sec-gpc'] || '' });
+      if (u === '/tp-set') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Set-Cookie': 'tp=1; SameSite=None; Secure; Path=/' });
+        return res.end('<!doctype html><title>存 Cookie</title>');
+      }
+      const js = {
+        '/zhixin-test-ad.js': 'window.adLoaded = true',
+        '/fine.js': 'window.fineLoaded = true',
+        '/cookie.js': `for (const [c, v] of [['.cmplz-accept', 'accept'], ['.cmplz-deny', 'deny']]) {
+          document.querySelector(c).addEventListener('click', () => {
+            window.choice = v;
+            document.cookie = 'cmplz_banner-status=dismissed; path=/';
+            document.querySelector('.cmplz-cookiebanner').style.display = 'none';
+          });
+        }`,
+      }[u];
+      if (js) {
+        res.writeHead(200, { 'Content-Type': 'text/javascript' });
+        return res.end(js);
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      if (u === '/cookie') {
+        return res.end(`<!doctype html><title>Cookie 测试</title><h1>正文</h1>
+          <div id="cmplz-cookiebanner-container"><div class="cmplz-cookiebanner" style="position:fixed;left:0;right:0;bottom:0;padding:24px;background:#eee">
+          我们用 Cookie <button class="cmplz-accept">接受</button> <button class="cmplz-deny">拒绝</button></div></div>
+          <script src="/cookie.js"></script>`);
+      }
+      if (u === '/tp-page') {
+        return res.end(`<!doctype html><title>第三方 Cookie 测试</title><script>addEventListener('message', (e) => { window.got = e.data })</script>
+          <iframe src="http://localhost:${site.address().port}/tp-frame"></iframe>`);
+      }
+      if (u === '/tp-frame') {
+        return res.end(`<!doctype html><script>document.cookie = 'tpjs=1; SameSite=None; Secure';
+          parent.postMessage({ cookie: document.cookie, gpc: navigator.globalPrivacyControl }, '*')</script>`);
+      }
+      if (u === '/cmp-page') {
+        return res.end(`<!doctype html><title>小框里的 Cookie 弹窗</title><h1>正文</h1>
+          <script>addEventListener('message', (e) => { if (e.data?.cmp) window.frameChoice = e.data.cmp })</script>
+          <iframe src="http://localhost:${site.address().port}/cmp-frame" style="width:600px;height:120px;border:0"></iframe>`);
+      }
+      if (u === '/cmp-frame') {
+        return res.end(`<!doctype html><div id="test-cmp" style="padding:20px;background:#eee">我们用 Cookie
+          <button class="accept">接受</button> <button class="reject">拒绝</button></div>
+          <script>for (const [c, v] of [['.accept', 'accept'], ['.reject', 'deny']]) {
+            document.querySelector(c).addEventListener('click', () => {
+              document.getElementById('test-cmp').style.display = 'none';
+              parent.postMessage({ cmp: v }, '*');
+            });
+          }</script>`);
+      }
+      if (u === '/frame-login') {
+        return res.end('<!doctype html><title>小框里的登录</title><iframe src="/login" style="width:500px;height:200px;border:0"></iframe>');
+      }
+      if (u === '/login') {
+        return res.end(`<!doctype html><title>登录测试</title><form action="/welcome" method="post">
+          <input name="u" autocomplete="username"> <input name="p" type="password"> <button>登录</button></form>`);
+      }
+      if (u === '/ad') {
+        return res.end(`<!doctype html><title>广告测试</title><h1>正文</h1><div class="zhixin-test-banner">广告</div>
+          <script src="/zhixin-test-ad.js"></script><script src="/fine.js"></script>`);
+      }
+      res.end(`<!doctype html><title>权限测试</title><h1>${u}</h1>`);
+    });
+    await new Promise((r) => site.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${site.address().port}`;
+    const origin = base;
+    const pjs = (js, t = activeTabOf()) => t.view.webContents.executeJavaScript(js, true);
+    const adState = (t) => pjs(`({ ad: !!window.adLoaded, fine: !!window.fineLoaded,
+      banner: getComputedStyle(document.querySelector('.zhixin-test-banner')).display })`, t);
+    check('拦截名单准备好了', f.adblock.ready());
+    f.go(`${base}/ad`);
+    await settle();
+    let adSt = await adState();
+    check('广告脚本被拦了, 正常的脚本照样拿', !adSt.ad && adSt.fine, JSON.stringify(adSt));
+    check('广告的位置藏起来了', adSt.banner === 'none', adSt.banner);
+
+    // ---- 网站设置的小框: 关掉这个网站的拦截 ----
+    check('网页上有网站设置按钮', await bar(`!document.getElementById('site').hidden`));
+    await bar(`document.getElementById('site').click()`);
+    await wait(900);
+    const sitePanel = f.panels(ctx).site;
+    const siteJs = (js) => sitePanel.view.webContents.executeJavaScript(js);
+    check('点了弹出网站设置, 一行拦截广告 (开着)', sitePanel?.shown && (await siteJs(`document.querySelectorAll('.opt').length`)) === 1
+      && (await siteJs(`document.querySelector('.opt .switch').checked`)) === true && (await siteJs(`head.textContent`)) === `127.0.0.1:${site.address().port}`);
+    await cap('p1-site.png');
+    await siteJs(`document.querySelector('.opt .switch').click()`);
+    await settle();
+    adSt = await adState();
+    check('关掉以后重新加载, 这个网站不拦了', f.adblock.isPaused(base) && adSt.ad && adSt.banner !== 'none', JSON.stringify(adSt));
+    f.adblock.setPaused(base, true); // 再打开
+    f.adblock.setPaused(base, false);
+    sitePanel.view.webContents.executeJavaScript('window.blur()');
+    hidePanelOf('site');
+    f.pageOf(ctx).reload();
+    await settle();
+    adSt = await adState();
+    check('打开回来, 又拦了', !f.adblock.isPaused(base) && !adSt.ad && adSt.banner === 'none', JSON.stringify(adSt));
+
+    // ---- 自动拒绝 Cookie 弹窗 (测试页仿一个常见的 Cookie 弹窗 Complianz, 用 DuckDuckGo 真的规则) ----
+    f.go(`${base}/cookie`);
+    await settle();
+    for (let i = 0; i < 30 && !(await pjs('window.choice || ""')); i++) await wait(200);
+    const ck = await pjs(`({ choice: window.choice || '', shown: getComputedStyle(document.querySelector('.cmplz-cookiebanner')).display })`);
+    check('Cookie 弹窗自动点了拒绝, 弹窗没了', ck.choice === 'deny' && ck.shown === 'none', JSON.stringify(ck));
+    const cd = f.consent.done(activeTabOf().view.webContents);
+    check('认出是哪一家的弹窗', cd.some((x) => x.type === 'autoconsentDone' && /complianz/i.test(x.cmp)), JSON.stringify(cd));
+    await cap('c1-cookie.png');
+
+    // ---- 嵌在小框 (iframe) 里的 Cookie 弹窗: 小框里也跑拒绝程序 (测试用一条自己的规则, 只认这个测试页的小框) ----
+    f.consent.useRules([{
+      name: 'zhixin-test-frame',
+      runContext: { main: false, frame: true, urlPattern: '^http://localhost:\\d+/cmp-frame' },
+      prehideSelectors: [],
+      detectCmp: [{ exists: '#test-cmp' }],
+      detectPopup: [{ visible: '#test-cmp' }],
+      optIn: [{ waitForThenClick: '#test-cmp .accept' }],
+      optOut: [{ waitForThenClick: '#test-cmp .reject' }],
+    }]);
+    f.go(`${base}/cmp-page`);
+    await settle();
+    for (let i = 0; i < 30 && !(await pjs('window.frameChoice || ""')); i++) await wait(200);
+    check('小框里的 Cookie 弹窗也自动点了拒绝', (await pjs('window.frameChoice || ""')) === 'deny', await pjs('window.frameChoice || ""'));
+    check('认出是小框里的那个弹窗', f.consent.done(activeTabOf().view.webContents).some((x) => x.type === 'autoconsentDone' && x.cmp === 'zhixin-test-frame'),
+      JSON.stringify(f.consent.done(activeTabOf().view.webContents)));
+    await cap('c2-cookie-frame.png');
+
+    // ---- 挡第三方 Cookie (127.0.0.1 的网页里嵌 localhost 的, 算两个网站) ----
+    const tpOther = `http://localhost:${site.address().port}`;
+    f.go(`${tpOther}/tp-set`);
+    await settle();
+    f.go(`${base}/tp-page`);
+    await settle();
+    for (let i = 0; i < 20 && !(await pjs('window.got || null')); i++) await wait(150);
+    const tp = await pjs('window.got || null');
+    const tpReq = siteLog.filter((r) => r.url === '/tp-frame').at(-1);
+    check('嵌在别的网站里: 请求不带它的 Cookie, 也存不了、读不到', !!tp && tp.cookie === '' && tpReq?.cookie === '', JSON.stringify({ tp, tpReq }));
+    f.go(`${tpOther}/tp-frame`);
+    await settle();
+    check('直接打开那个网站: 它自己的 Cookie 照样有', /tp=1/.test(siteLog.filter((r) => r.url === '/tp-frame').at(-1)?.cookie || ''));
+
+    // ---- 「别卖我的数据」信号 (GPC) ----
+    check('请求都带 Sec-GPC: 1 (嵌着的也带)', tpReq?.gpc === '1' && siteLog.filter((r) => r.url === '/tp-page').at(-1)?.gpc === '1');
+    check('网页里和嵌着的小框里 navigator.globalPrivacyControl 都是 true', (await pjs('navigator.globalPrivacyControl')) === true && tp?.gpc === true);
+
+    // ---- 网址里的跟踪尾巴 ----
+    const cleanFrom = siteLog.length;
+    f.go(`${base}/clean?utm_source=news&id=5&fbclid=abc#top`);
+    await settle();
+    check('打开时去掉了跟踪尾巴, 别的留着', urlOf(activeTabOf()) === `${base}/clean?id=5#top`, urlOf(activeTabOf()));
+    const cleanReqs = siteLog.slice(cleanFrom).map((r) => r.url);
+    check('带尾巴的网址根本没发给网站', cleanReqs.includes('/clean?id=5') && !cleanReqs.some((x) => /utm_|fbclid/.test(x)), JSON.stringify(cleanReqs));
+    const { clipboard } = require('electron');
+    const realWrite = clipboard.writeText;
+    let copied = null;
+    clipboard.writeText = (t) => { copied = t; }; // 不碰真的剪贴板
+    if (clipboard.writeText !== realWrite) {
+      menuOf({ linkURL: 'https://example.com/a?utm_medium=mail&b=1&gclid=z' }).find((i) => i.label === T.copyLink).click();
+    }
+    clipboard.writeText = realWrite;
+    check('右键拷贝链接也去掉了', copied === 'https://example.com/a?b=1', String(copied));
+
+    // ---- 网站要权限: 先问 ----
+    const permPanel = () => f.panels(ctx).perm;
+    const pjsPanel = (js) => permPanel().view.webContents.executeJavaScript(js);
+    f.go(`${base}/perm`);
+    await settle();
+    pjs(`navigator.mediaDevices.getUserMedia({ video: true, audio: true }).then(() => window.cam = 'ok', (e) => window.cam = e.name)`);
+    await wait(900);
+    check('要摄像头和麦克风: 弹出询问', permPanel()?.shown && (await pjsPanel(`document.querySelectorAll('.want').length`)) === 2,
+      await pjsPanel(`document.body.innerText`).catch(() => ''));
+    await cap('p2-ask-camera.png');
+    await pjsPanel(`document.getElementById('block').click()`);
+    await wait(600);
+    check('点不允许: 网页拿不到、记下来了', (await pjs('window.cam')) === 'NotAllowedError' && !permPanel().shown
+      && f.perms().get(origin, 'camera') === 'block' && f.perms().get(origin, 'microphone') === 'block', await pjs('window.cam'));
+    pjs(`Notification.requestPermission().then((r) => window.note = r)`);
+    await wait(900);
+    check('要发通知: 弹出询问', permPanel().shown && (await pjsPanel(`document.querySelector('.want').textContent`)) === T.ask.notifications);
+    await pjsPanel(`document.getElementById('allow').click()`);
+    await wait(600);
+    check('点允许: 网页拿到了、记下来了', (await pjs('window.note')) === 'granted' && f.perms().get(origin, 'notifications') === 'allow'
+      && (await pjs('Notification.permission')) === 'granted');
+    pjs(`navigator.mediaDevices.getUserMedia({ audio: true }).then(() => window.mic = 'ok', (e) => window.mic = e.name)`);
+    await wait(700);
+    check('不允许过的再要: 不问, 直接不给', !permPanel().shown && (await pjs('window.mic')) === 'NotAllowedError');
+    pjs(`navigator.geolocation.getCurrentPosition(() => window.geo = 'ok', (e) => window.geo = e.code)`);
+    await wait(900);
+    check('要位置: 弹出询问', permPanel().shown);
+    f.go(`${base}/other`);
+    await settle();
+    check('没回答就换了网页: 小框收起, 没记', !permPanel().shown && f.perms().get(origin, 'location') === null);
+    await bar(`document.getElementById('site').click()`);
+    await wait(900);
+    const kinds = await siteJs(`[...document.querySelectorAll('.opt')].map((o) => o.querySelector('span').textContent + (o.querySelector('.switch').checked ? '开' : '关')).join(' ')`);
+    check('网站设置里列出记过的权限', kinds === [T.blockAds + '开', T.kind.camera + '关', T.kind.microphone + '关', T.kind.notifications + '开'].join(' '), kinds);
+    await cap('p3-site-perms.png');
+    await siteJs(`document.querySelectorAll('.opt .switch')[1].click()`);
+    await wait(300);
+    check('在网站设置里把摄像头改成允许', f.perms().get(origin, 'camera') === 'allow');
+    hidePanelOf('site');
+
+    // ---- 无痕窗口 ----
+    check('文件菜单里有新建无痕窗口 Cmd+Shift+N', Menu.getApplicationMenu().items.flatMap((x) => x.submenu?.items || [])
+      .some((i) => i.label === T.newPrivate && i.accelerator === 'CmdOrCtrl+Shift+N'));
+    await pjs(`document.cookie = 'plain=1; path=/'`);
+    const visitsP = f.hist().all().length;
+    const closedP = f.closed.length;
+    f.openPrivate(`${base}/ad`);
+    await wait(300);
+    const privCtx = [...f.windows.values()].find((c) => c.private);
+    await settle(privCtx);
+    const privTab = privCtx?.tabs[0];
+    check('开了无痕窗口, 用另外的 session', !!privCtx && privCtx.ses !== ctx.ses && privCtx.ses === f.privateSes());
+    check('无痕窗口样子不一样 (深色、右上角有图标)', await privCtx.win.webContents.executeJavaScript(
+      `document.body.classList.contains('private') && !document.getElementById('private-mark').hidden`));
+    adSt = await adState(privTab);
+    check('无痕窗口里也拦广告', !adSt.ad && adSt.fine && adSt.banner === 'none', JSON.stringify(adSt));
+    check('无痕窗口看不到平常的 cookie', (await pjs('document.cookie', privTab)) === '');
+    await pjs(`document.cookie = 'secret=2; path=/'`, privTab);
+    check('平常的窗口看不到无痕的 cookie', (await pjs('document.cookie')).includes('plain=1') && !(await pjs('document.cookie')).includes('secret'));
+    privTab.view.webContents.loadURL(`${base}/second`);
+    await settle(privCtx);
+    check('无痕窗口不记历史记录', f.hist().all().length === visitsP, `${visitsP} -> ${f.hist().all().length}`);
+    check('记开着的标签时不算无痕窗口', f.sessionData().windows.length === 1);
+    pjs(`Notification.requestPermission().then((r) => window.note = r)`, privTab);
+    await wait(900);
+    check('无痕窗口里平常允许过的通知还要再问', privCtx.panels.perm?.shown);
+    await wait(600);
+    console.log('  无痕窗口的询问框', JSON.stringify(privCtx.panels.perm.view.getBounds()), privCtx.panels.perm.view.getVisible(), privCtx.panels.perm.ready, JSON.stringify(privCtx.addr));
+    const capWin = privCtx.win;
+    {
+      const id = capWin.getMediaSourceId().split(':')[1];
+      try {
+        execFileSync('screencapture', ['-x', '-o', `-l${id}`, path.join(dir, 'p4-private.png')], { stdio: 'ignore' });
+      } catch {
+        // 截不了就算了
+      }
+      console.log('p4-private.png  无痕窗口');
+    }
+    await privCtx.panels.perm.view.webContents.executeJavaScript(`document.getElementById('allow').click()`);
+    await wait(400);
+    check('无痕窗口里允许的不记进平常的', f.perms().get(origin, 'notifications') === 'allow' && (await pjs('window.note', privTab)) === 'granted');
+    f.addTab(privCtx, `${base}/third`);
+    await settle(privCtx);
+    f.closeTab(privCtx, privCtx.active);
+    check('关掉无痕的标签不进找回列表', f.closed.length === closedP);
+    privCtx.win.close();
+    await wait(800);
+    check('无痕窗口关了也不进找回列表, 东西清掉了', f.closed.length === closedP && !f.privateSes() && f.windows.size === 1);
+    f.openPrivate(`${base}/again`);
+    await wait(300);
+    const privCtx2 = [...f.windows.values()].find((c) => c.private);
+    await settle(privCtx2);
+    check('再开无痕窗口: 上次的 cookie 没了', (await pjs('document.cookie', privCtx2.tabs[0])) === '');
+    privCtx2.win.close();
+    await wait(800);
+    // ---- 记住密码 (本机的登录页, 每次现编的假账号) ----
+    const fakeUser = 'tester-' + crypto.randomBytes(3).toString('hex');
+    const fakePass = crypto.randomBytes(8).toString('hex');
+    const fakePass2 = crypto.randomBytes(8).toString('hex');
+    const PW = f.pwds();
+    const savePanel = () => f.panels(ctx).pwsave;
+    const listPanel = () => f.panels(ctx).pwlist;
+    // 真的用鼠标点网页里的一个东西
+    const clickIn = async (t, sel) => {
+      const [x, y] = await pjs(`(() => { const r = document.querySelector('${sel}').getBoundingClientRect();
+        return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)]; })()`, t);
+      const wc = t.view.webContents;
+      wc.focus();
+      wc.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
+      wc.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
+    };
+    const login = async (t, user, pass) => {
+      await pjs(`document.querySelector('[name=u]').value = ${JSON.stringify(user)};
+        document.querySelector('[name=p]').value = ${JSON.stringify(pass)};
+        document.querySelector('button').click(); 0`, t);
+      await wait(400);
+    };
+    f.go(`${base}/login`);
+    await settle();
+    await clickIn(activeTabOf(), '[name=u]');
+    await wait(500);
+    check('没存过密码: 点进登录框不弹列表', !listPanel()?.shown);
+    await login(activeTabOf(), fakeUser, fakePass);
+    await settle();
+    const svJs = (js) => savePanel().view.webContents.executeJavaScript(js);
+    check('提交登录: 问存不存, 用户名对', savePanel()?.shown && (await svJs('head.textContent')) === T.savePw
+      && (await svJs('user.value')) === fakeUser && PW.list().length === 0);
+    check('提交以后网页照样跳走', urlOf(activeTabOf()).endsWith('/welcome'));
+    await cap('w1-save-password.png');
+    await svJs(`save.click()`);
+    await wait(500);
+    const saved = PW.list();
+    check('点保存: 存下了, 小框收起', saved.length === 1 && saved[0].username === fakeUser && saved[0].origin === origin
+      && PW.get(saved[0].id).password === fakePass && !savePanel().shown);
+    f.go(`${base}/login`);
+    await settle();
+    await clickIn(activeTabOf(), '[name=u]');
+    await wait(600);
+    check('点进登录框: 下面列出存过的账号', listPanel()?.shown
+      && (await listPanel().view.webContents.executeJavaScript(`document.querySelectorAll('.acct').length`)) === 1);
+    await cap('w2-fill.png');
+    await listPanel().view.webContents.executeJavaScript(`document.querySelector('.acct').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); 0`);
+    await wait(500);
+    const pwFilled = await pjs(`[document.querySelector('[name=u]').value, document.querySelector('[name=p]').value]`);
+    check('点了就填进去', pwFilled[0] === fakeUser && pwFilled[1] === fakePass && !listPanel().shown);
+    await pjs(`document.querySelector('button').click(); 0`);
+    await settle();
+    check('用存着的登录: 不再问', !savePanel().shown);
+    f.go(`${base}/login`);
+    await settle();
+    await login(activeTabOf(), fakeUser, fakePass2);
+    await settle();
+    check('同一个用户名换了密码: 问要不要更新', savePanel().shown && (await svJs('head.textContent')) === T.updatePw);
+    await svJs(`document.getElementById('no').click()`);
+    await wait(400);
+    check('点不用了: 还是原来的密码', !savePanel().shown && PW.get(saved[0].id).password === fakePass);
+    // 小框里的登录框 (跟外面同一个网站、存过密码): 不列账号、不问存不存, 防嵌着的别家网页骗密码
+    f.go(`${base}/frame-login`);
+    await settle();
+    const inner = activeTabOf().view.webContents.mainFrame.frames[0];
+    const [fx, fy] = await pjs(`(() => { const r = document.querySelector('iframe').getBoundingClientRect(); return [r.left, r.top]; })()`);
+    const [ix, iy] = await inner.executeJavaScript(`(() => { const r = document.querySelector('[name=u]').getBoundingClientRect();
+      return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+    activeTabOf().view.webContents.focus();
+    for (const type of ['mouseDown', 'mouseUp']) {
+      activeTabOf().view.webContents.sendInputEvent({ type, x: Math.round(fx + ix), y: Math.round(fy + iy), button: 'left', clickCount: 1 });
+    }
+    await wait(600);
+    check('点进小框里的登录框: 不列存过的账号', !listPanel()?.shown && (await inner.executeJavaScript('document.activeElement?.name')) === 'u');
+    await inner.executeJavaScript(`document.querySelector('[name=u]').value = 'frame-user'; document.querySelector('[name=p]').value = ${JSON.stringify(fakePass2)};
+      document.querySelector('button').click(); 0`);
+    await wait(800);
+    check('在小框里登录: 不问存不存', !savePanel().shown && PW.list().length === 1);
+    f.openPrivate(`${base}/login`);
+    await wait(300);
+    const privCtx3 = [...f.windows.values()].find((c) => c.private);
+    await settle(privCtx3);
+    await login(privCtx3.tabs[0], 'someone-else', fakePass2);
+    await settle(privCtx3);
+    check('无痕窗口里登录不问存不存', !privCtx3.panels.pwsave?.shown && PW.list().length === 1);
+    privCtx3.win.close();
+    await wait(800);
+    check('菜单里有密码', Menu.getApplicationMenu().items.flatMap((x) => x.submenu?.items || []).some((i) => i.label === T.passwords));
+    f.commands.passwords(ctx);
+    await settle();
+    const pwPage = activeTabOf();
+    const ppJs = (js) => pwPage.view.webContents.executeJavaScript(js);
+    check('密码页列出来, 密码先是圆点', urlOf(pwPage) === 'passwords.html' && (await ppJs(`document.querySelectorAll('.row').length`)) === 1
+      && (await ppJs(`document.querySelector('.secret').textContent`)) === '••••••••'
+      && (await ppJs(`document.querySelector('.user').textContent`)) === fakeUser);
+    await cap('w3-passwords.png');
+    await ppJs(`document.querySelector('.row button').click(); 0`);
+    await wait(500);
+    check('点眼睛看得见密码', (await ppJs(`document.querySelector('.secret').textContent`)) === fakePass);
+    const { dialog } = require('electron');
+    const realBox = dialog.showMessageBox;
+    dialog.showMessageBox = async () => ({ response: 0 }); // 测试时不弹真的确认框, 当作点了删除
+    await ppJs(`document.querySelectorAll('.row button')[2].click(); 0`);
+    await wait(600);
+    dialog.showMessageBox = realBox;
+    check('删掉了', PW.list().length === 0 && (await ppJs(`document.querySelectorAll('.row').length`)) === 0);
+    f.closeTab(ctx, pwPage.id);
+    f.closed.pop();
+
+    site.close();
+    f.selectTab(ctx, ctx.tabs[0].id);
+    await wait(300);
+
+    // ---- 很多标签、深色 ----
+    for (let i = 0; i < 12; i++) f.addTab(ctx);
+    await settle();
+    f.selectTab(ctx, ctx.tabs[1].id);
+    f.splitTab(ctx, ctx.tabs[0]);
+    await settle();
+    await cap('8-many-tabs.png');
+    nativeTheme.themeSource = 'dark';
+    await wait(1200);
+    await cap('9-dark.png');
+    f.openFind(ctx);
+    const right2 = await bar(`Math.round(document.getElementById('dl').getBoundingClientRect().right)`);
+    await wait(800);
+    f.toggleDownloads(ctx, right2);
+    await wait(800);
+    await cap('9b-dark-panels.png');
+    // 深色时新标签页中间那个框下面的提示
+    f.toggleDownloads(ctx, right2);
+    const darkHome = f.addTab(ctx);
+    f.selectTab(ctx, darkHome.id);
+    await settle();
+    darkHome.view.webContents.focus();
+    await darkHome.view.webContents.executeJavaScript(`q.focus(); q.value = 'exa'; q.dispatchEvent(new Event('input')); 0`, true);
+    await wait(900);
+    check('深色: 中间的框也弹出提示', f.panels(ctx).suggest.shown);
+    await cap('9c-dark-home-suggest.png');
+    f.closeTab(ctx, darkHome.id);
+    await settle();
+
+    // ---- 找回关掉的窗口 ----
+    const c2 = f.createWindow();
+    await settle(c2);
+    c2.tabs[0].view.webContents.loadURL('https://example.com/');
+    await settle(c2);
+    f.addTab(c2, 'https://example.org/');
+    await settle(c2);
+    c2.win.close();
+    await wait(800);
+    check('第二个窗口关了', f.windows.size === 1);
+    f.reopenClosed();
+    await wait(300);
+    const c3 = [...f.windows.values()].find((x) => x !== ctx);
+    if (c3) await settle(c3);
+    check('窗口找回来了, 两个标签都在', !!c3 && c3.tabs.length === 2 && urlOf(c3.tabs[0]) === 'https://example.com/'
+      && urlOf(c3.tabs[1]) === 'https://example.org/' && c3.active === c3.tabs[1].id);
+    c3?.win.close();
+    await wait(500);
+
+    // ---- 一键删除 ----
+    {
+      const { dialog, session: S } = require('electron');
+      const realBox = dialog.showMessageBox;
+      check('历史记录菜单里有删除浏览数据', Menu.getApplicationMenu().items.flatMap((x) => x.submenu?.items || [])
+        .some((i) => i.label === T.fire + '…' && i.accelerator === 'CmdOrCtrl+Shift+Backspace'));
+      check('工具栏上有火焰按钮', await bar(`!document.getElementById('fire').hidden`));
+      for (let i = 0; i < 3; i++) f.addTab(ctx, 'https://example.com/');
+      await settle();
+      const other = f.createWindow();
+      await settle(other);
+      f.openPrivate('https://example.org/');
+      await wait(300);
+      const priv = [...f.windows.values()].find((c) => c.private);
+      await settle(priv);
+      check('无痕窗口没有火焰按钮', await priv.win.webContents.executeJavaScript(`document.getElementById('fire').hidden`));
+      await S.defaultSession.cookies.set({ url: 'https://example.com/', name: 'zx', value: '1', expirationDate: Date.now() / 1000 + 3600 });
+      f.marks().add('https://example.net/', '留着的书签', null);
+      f.pwds().save('https://example.net', 'keep-' + crypto.randomBytes(2).toString('hex'), crypto.randomBytes(6).toString('hex'));
+      f.closeTab(ctx, ctx.tabs[ctx.tabs.length - 1].id);
+      const nTabs = ctx.tabs.length;
+      const nWins = f.windows.size;
+      check('删之前: 很多标签、有历史记录、有 cookie、有可找回的', nTabs > 3 && f.hist().all().length > 0 && f.closed.length > 0
+        && (await S.defaultSession.cookies.get({})).length > 0, `${nTabs} 个标签`);
+      await cap('f1-fire.png');
+      dialog.showMessageBox = async () => ({ response: 1 }); // 先点取消
+      check('点取消: 什么都不动', (await f.fire(ctx)) === false && ctx.tabs.length === nTabs && f.windows.size === nWins && f.hist().all().length > 0);
+      dialog.showMessageBox = async () => ({ response: 0 });
+      check('点删除', (await f.fire(ctx)) === true);
+      dialog.showMessageBox = realBox;
+      await settle();
+      check('平常的标签只剩一个新标签页, 别的平常窗口关了, 无痕窗口留着', ctx.tabs.length === 1 && urlOf(ctx.tabs[0]) === 'home.html'
+        && f.windows.size === 2 && f.windows.has(priv.win.webContents.id), `${ctx.tabs.length} 个标签 ${f.windows.size} 个窗口`);
+      check('历史记录、找回列表、下载列表空了', f.hist().all().length === 0 && f.closed.length === 0 && f.dl.items().length === 0);
+      check('cookie 没了', (await S.defaultSession.cookies.get({})).length === 0);
+      check('书签、密码留着', f.marks().list().some((b) => b.title === '留着的书签') && f.pwds().list().length === 1);
+      check('记开着的标签: 也只剩一个', f.sessionData().windows.length === 1 && f.sessionData().windows[0].tabs.length === 1);
+      await cap('f2-after-fire.png');
+      priv.win.close();
+      await wait(800);
+    }
+
+    // ---- 别的程序里点的链接、双击的网页文件在知新里开; 网页崩溃、卡住 ----
+    {
+      const { dialog } = require('electron');
+      const pages = http.createServer((req, res) => {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        if (req.url.startsWith('/hang')) {
+          res.end('<title>卡住</title><h1>按一下键就卡住</h1><script>addEventListener("keydown", () => { for (;;) {} });</script>');
+        } else {
+          res.end(`<title>好的 ${req.url}</title><h1>好的网页 ${req.url}</h1>`);
+        }
+      });
+      await new Promise((r) => pages.listen(0, '127.0.0.1', r));
+      const pb = `http://127.0.0.1:${pages.address().port}`;
+      const ev = { preventDefault() {} };
+      const urlNow = () => f.pageOf(ctx).getURL();
+
+      check('苹果菜单里有设为默认浏览器 (测试时不点, 不然真的改了)', Menu.getApplicationMenu().items[0].submenu.items
+        .some((i) => i.id === 'setDefault' && i.label === T.setDefault) && f.isDefault() === false);
+
+      f.openPrivate(pb + '/private');
+      await wait(300);
+      const priv = [...f.windows.values()].find((c) => c.private);
+      await settle(priv);
+      const n0 = ctx.tabs.length;
+      app.emit('open-url', ev, pb + '/from-mail');
+      await settle();
+      check('别的程序里点的链接: 开在平常窗口的新标签里 (不放进无痕窗口)', ctx.tabs.length === n0 + 1 && urlNow() === pb + '/from-mail'
+        && priv.tabs.length === 1);
+      priv.win.close();
+      await wait(600);
+      app.emit('open-url', ev, 'javascript:alert(1)');
+      await wait(300);
+      check('不是网址的不开', ctx.tabs.length === n0 + 1);
+      const local = path.join(dir, '本机网页.html');
+      fs.writeFileSync(local, '<title>本机网页</title><h1>双击打开的网页文件</h1>');
+      app.emit('open-file', ev, local);
+      await settle();
+      check('双击的网页文件在新标签里开', ctx.tabs.length === n0 + 2 && urlNow() === require('node:url').pathToFileURL(local).href
+        && f.pageOf(ctx).getTitle() === '本机网页');
+      app.emit('second-instance', ev, ['/x/Zhixin.exe', '--some-switch', pb + '/second', local, 'no.html', '/not/there.html']);
+      await settle();
+      check('Windows 上再开一次带着网址: 交给开着的这个', ctx.tabs.length === n0 + 4
+        && urlOf(ctx.tabs[ctx.tabs.length - 2]) === pb + '/second', `${ctx.tabs.length - n0} 个新标签`);
+      await cap('g0-open-url.png');
+
+      // 崩溃: 前面一个网页, 后面一个网页, 后面那个崩了
+      const t = f.addTab(ctx, pb + '/a');
+      await settle();
+      f.go(pb + '/b');
+      await settle();
+      const wc = t.view.webContents;
+      wc.forcefullyCrashRenderer();
+      await wait(800);
+      await settle();
+      const crashText = await wc.executeJavaScript('document.body.innerText').catch(() => '');
+      check('崩溃了: 换成提示页', urlOf(t).startsWith('error.html?code=crash') && crashText.includes(T.crashed) && crashText.includes(T.reload)
+        && crashText.includes('127.0.0.1'), crashText.replace(/\n/g, ' '));
+      check('地址栏还是原来的网址, 标签名是提示', (await bar('addr.value')) === pb + '/b'
+        && (await bar(`document.querySelector('.tab.active .title')?.textContent || ''`)) === T.crashed);
+      check('后退记录: 崩了的那条换成提示页, 前面的还在', wc.navigationHistory.length() === 2
+        && wc.navigationHistory.getEntryAtIndex(0).url === pb + '/a');
+      await cap('g1-crash.png');
+      await wc.executeJavaScript('document.getElementById("retry").click()');
+      await settle();
+      check('点重新加载: 网页回来了, 提示页那条没了', wc.getURL() === pb + '/b' && wc.navigationHistory.length() === 2
+        && wc.navigationHistory.canGoBack() && wc.getTitle() === '好的 /b', `${wc.navigationHistory.length()} 条`);
+      wc.forcefullyCrashRenderer();
+      await wait(800);
+      await settle();
+      f.commands.reload(ctx);
+      await settle();
+      check('再崩一次, 用工具栏的刷新按钮也行', wc.getURL() === pb + '/b' && wc.navigationHistory.length() === 2);
+      wc.navigationHistory.goBack();
+      await settle();
+      check('后退回到前一个网页', wc.getURL() === pb + '/a');
+      wc.loadFile(path.join(__dirname, 'ui', 'error.html'), { query: { code: 'oom', url: pb + '/big' } });
+      await settle();
+      check('内存不够的提示', (await wc.executeJavaScript('document.body.innerText')).includes(T.oom));
+
+      // 卡住: 真的让网页卡住, 等系统发现 (要十几秒)
+      wc.loadURL(pb + '/hang');
+      await settle();
+      const realBox = dialog.showMessageBox;
+      let asked = null;
+      dialog.showMessageBox = async (_w, o) => { asked = o; return { response: 1 }; }; // 点「退出网页」
+      wc.focus();
+      wc.sendInputEvent({ type: 'keyDown', keyCode: 'A' });
+      wc.sendInputEvent({ type: 'keyUp', keyCode: 'A' });
+      for (let i = 0; i < 120 && !asked; i++) {
+        await wait(500);
+        if (i % 10 === 9) wc.sendInputEvent({ type: 'mouseMove', x: 100 + i, y: 100 }); // 一直有事要它做, 它才会被发现卡住
+      }
+      check('网页卡住了: 问等待还是退出网页', !!asked && asked.message === T.hung && asked.buttons.join() === [T.wait, T.exitPage].join()
+        && asked.detail === '127.0.0.1:' + pages.address().port);
+      await wait(800);
+      await settle();
+      check('选了退出网页: 换成崩溃的提示页', urlOf(t).startsWith('error.html?code=crash') && (await bar('addr.value')) === pb + '/hang');
+      dialog.showMessageBox = realBox;
+      // 真的弹出来的样子; 网页自己好了, 框就收起来
+      f.commands.reload(ctx);
+      await settle();
+      wc.emit('unresponsive');
+      await wait(800);
+      await cap('g2-hung.png');
+      check('弹出来了', !!t.hung);
+      wc.emit('responsive');
+      await wait(800);
+      check('网页好了, 框收起来了', !t.hung);
+      await cap('g3-hung-gone.png');
+
+      // 工具栏崩了: 自己重新加载
+      win.webContents.forcefullyCrashRenderer();
+      await wait(1500);
+      await settle();
+      check('工具栏崩了自己回来', (await bar(`document.querySelectorAll('.tab').length`)) === ctx.tabs.length
+        && (await bar('addr.value')) === pb + '/hang');
+      await cap('g4-toolbar-revived.png');
+      pages.close();
+    }
+
+    // 一个一个关掉, 最后一个关了窗口也该关
+    while (ctx.tabs.length > 1) f.closeTab(ctx, ctx.active);
+    check('只剩 1 个标签', ctx.tabs.length === 1);
+    console.log(failed ? `有 ${failed} 处不对` : '全部对');
+    f.closeTab(ctx, ctx.active);
+    await wait(1000);
+  } catch (e) {
+    console.error('测试出错', e);
+  }
+  app.quit();
+};

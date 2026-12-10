@@ -1,0 +1,80 @@
+{
+  "name": "zhixin",
+  "productName": "Zhixin",
+  "version": "0.1.0",
+  "private": true,
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "prestart": "node scripts/consent.js",
+    "test": "node --test test/",
+    "mac": "electron-builder --mac --arm64",
+    "win": "electron-builder --win --x64",
+    "consent": "node scripts/consent.js",
+    "premac": "node scripts/consent.js",
+    "prewin": "node scripts/consent.js"
+  },
+  "build": {
+    "appId": "io.github.aizhang453-hash.zhixin",
+    "productName": "Zhixin",
+    "files": [
+      "src/**/*",
+      "!src/dev-shot.js",
+      "!node_modules/@duckduckgo/autoconsent/**/*",
+      "!node_modules/@duckduckgo/autoconsent/**/.*",
+      "!node_modules/@duckduckgo/autoconsent/**/.*/**",
+      "node_modules/@duckduckgo/autoconsent/package.json",
+      "node_modules/@duckduckgo/autoconsent/LICENSE",
+      "node_modules/@duckduckgo/autoconsent/dist/autoconsent.cjs.js",
+      "node_modules/@duckduckgo/autoconsent/rules/compact-rules.json"
+    ],
+    "directories": {
+      "output": "dist"
+    },
+    "mac": {
+      "target": "dir",
+      "identity": null,
+      "category": "public.app-category.productivity",
+      "extendInfo": {
+        "LSHasLocalizedDisplayName": true,
+        "CFBundleURLTypes": [
+          {
+            "CFBundleURLName": "Web site URL",
+            "CFBundleURLSchemes": [
+              "http",
+              "https"
+            ]
+          }
+        ],
+        "CFBundleDocumentTypes": [
+          {
+            "CFBundleTypeName": "HTML document",
+            "CFBundleTypeRole": "Viewer",
+            "LSItemContentTypes": [
+              "public.html",
+              "public.xhtml"
+            ]
+          }
+        ]
+      },
+      "extraResources": [
+        {
+          "from": "build/lproj",
+          "to": "."
+        }
+      ]
+    },
+    "win": {
+      "target": "zip"
+    },
+    "icon": "build/icon.png"
+  },
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0"
+  },
+  "dependencies": {
+    "@duckduckgo/autoconsent": "^18.22.0",
+    "@ghostery/adblocker-electron": "^2.20.3"
+  }
+}

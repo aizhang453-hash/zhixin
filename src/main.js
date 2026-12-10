@@ -1,0 +1,1987 @@
+// 主程序: 开窗口; 最上面一排标签页, 下面一条工具栏 (按钮、地址栏), 再下面放网页。
+// 每个标签页是一个 WebContentsView, 平常只显示选中的那个; 分屏时两个并排。
+const { app, BrowserWindow, WebContentsView, webContents, ipcMain, Menu, session, nativeTheme, clipboard, dialog, net, screen, systemPreferences, safeStorage } = require('electron');
+const path = require('node:path');
+const { pathToFileURL, fileURLToPath } = require('node:url');
+const toUrl = require('./ui/tourl.js');
+const strings = require('./ui/strings.js');
+const { safeIndex, reorder } = require('./order.js');
+const { stepZoom } = require('./zoom.js');
+const dl = require('./downloads.js');
+const { jsonFile } = require('./jsonfile.js');
+const { createHistory } = require('./history.js');
+const { createBookmarks } = require('./bookmarks.js');
+const { parseSuggest } = require('./suggest.js');
+const adblock = require('./adblock.js');
+const consent = require('./consent.js');
+const gpc = require('./gpc.js');
+const { cleanUrl } = require('./cleanurl.js');
+const { kindsOf, originOf, createPerms } = require('./perms.js');
+const { createPasswords } = require('./passwords.js');
+
+let T; // 界面上的字, 跟着电脑的语言 (app 准备好以后才知道)
+
+const BAR = 82; // 标签页 (38) + 工具栏 (44) 的高度, 跟 toolbar.css 一致
+const BM_H = 30; // 书签栏的高度, 跟 toolbar.css 一致
+const GAP = 6; // 分屏时中间那条能拖的缝
+const EDGE = 2; // 分屏时每个网页四周留的边 (正在用的那边画成蓝色)
+const MIN = 220; // 分屏时一边最窄多宽
+const UI = path.join(__dirname, 'ui');
+const HOME_URL = pathToFileURL(path.join(UI, 'home.html')).href;
+const mac = process.platform === 'darwin';
+const SHOT = process.env.BROWSER_SHOT; // 测试截图用, 见 dev-shot.js
+
+if (SHOT) {
+  app.setPath('userData', path.join(SHOT, 'profile')); // 测试不碰真的设置和记录
+  app.setPath('downloads', path.join(SHOT, 'downloads')); // 测试下载的东西也不放进真的下载文件夹
+  require('node:fs').mkdirSync(path.join(SHOT, 'downloads'), { recursive: true });
+  app.commandLine.appendSwitch('mute-audio');
+  // 测试窗口在别的窗口后面时系统会让它慢下来 (定时器拖延), 测试就不准了
+  app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+  app.commandLine.appendSwitch('disable-renderer-backgrounding');
+  app.commandLine.appendSwitch('disable-background-timer-throttling');
+}
+
+// 挡第三方 Cookie: 在 A 网站上时, 嵌在里面的别家 (广告、统计) 不能存、不能读它自己的 Cookie, 就没法跨网站认出你。
+// Safari、Brave 都是这样; 用的是 Chromium 自己的开关 (Chrome 原来打算默认挡, 后来没挡, 留下了这个开关)。
+app.commandLine.appendSwitch('test-third-party-cookie-phaseout');
+
+// 网站看到的名字跟 Chrome 一样 (去掉 Electron 和程序名), 不然有的网站不让用
+app.userAgentFallback = app.userAgentFallback
+  .replace(/ Electron\/\S+/, '')
+  .replace(/\(KHTML, like Gecko\) .*?Chrome\//, '(KHTML, like Gecko) Chrome/');
+
+// 是不是自己的某个页面 (首页、历史记录……): 只认程序里 ui 文件夹的那个文件
+const isPage = (url, name) => {
+  if (typeof url !== 'string' || !url.startsWith('file:')) return false;
+  try {
+    return fileURLToPath(url.split(/[?#]/)[0]) === path.join(UI, name);
+  } catch {
+    return false;
+  }
+};
+const pageUrl = (name) => pathToFileURL(path.join(UI, name)).href;
+const OWN_PAGES = ['home.html', 'error.html', 'history.html', 'bookmarks.html', 'passwords.html'];
+const isWeb = (url) => /^https?:/i.test(url || '');
+
+let hist; // 历史记录 (history.js)
+let marks; // 书签 (bookmarks.js)
+let sessionStore; // 上次开着的标签 (session.json)
+let quitting = false;
+let perms; // 网站权限 (平常窗口的, 存盘)
+let pwds; // 存着的密码
+
+const windows = new Map(); // 工具栏的 webContents 编号 -> 窗口 { win, tabs, active }
+let nextTabId = 1;
+
+const activeTab = (ctx) => ctx.tabs.find((t) => t.id === ctx.active);
+const pageOf = (ctx) => activeTab(ctx).view.webContents;
+const partnerOf = (ctx, tab) => (tab.pair ? ctx.tabs.find((t) => t.id === tab.pair) : null);
+
+// 地址栏里显示的网址: 首页不显示, 打不开的提示页显示原来要打开的网址
+function shownUrl(url) {
+  if (['home.html', 'history.html', 'bookmarks.html', 'passwords.html'].some((n) => isPage(url, n))) return '';
+  if (isPage(url, 'error.html')) return new URL(url).searchParams.get('url') || '';
+  return url;
+}
+
+function tabTitle(tab) {
+  const wc = tab.view.webContents;
+  const url = wc.getURL();
+  if (!url || isPage(url, 'home.html')) return T.newTab;
+  return wc.getTitle() || shownUrl(url);
+}
+
+function stateOf(ctx) {
+  const wc = pageOf(ctx);
+  return {
+    tabs: ctx.tabs.map((t) => ({
+      id: t.id,
+      title: tabTitle(t),
+      icon: t.icon,
+      loading: t.view.webContents.isLoading(),
+      pair: t.pair || null,
+    })),
+    active: ctx.active,
+    split: ctx.frames, // 分屏时两边的位置, 工具栏照着画边框和中间那条缝
+    zoom: wc.getURL().startsWith('file:') ? null : Math.round(wc.getZoomFactor() * 100),
+    url: shownUrl(wc.getURL()),
+    starable: isWeb(wc.getURL()),
+    starred: !!marks.find(wc.getURL()),
+    bm: bmShown() ? marks.list().map(({ id, title, icon }) => ({ id, title, icon })) : null,
+    loading: wc.isLoading(),
+    back: wc.navigationHistory.canGoBack(),
+    fwd: wc.navigationHistory.canGoForward(),
+  };
+}
+
+// 告诉工具栏现在的样子 (一下子来很多变化时只发一次)
+function send(ctx) {
+  if (ctx.pending) return;
+  ctx.pending = true;
+  setImmediate(() => {
+    ctx.pending = false;
+    if (ctx.win.isDestroyed() || !ctx.tabs.length) return;
+    ctx.win.webContents.send('state', stateOf(ctx));
+    ctx.win.setTitle(tabTitle(activeTab(ctx)));
+    const item = Menu.getApplicationMenu()?.getMenuItemById('split');
+    if (item && ctx.win.isFocused()) item.checked = !!activeTab(ctx).pair;
+    for (const t of ctx.tabs) if (t.picker) showPicker(ctx, t);
+  });
+  saveSessionSoon();
+}
+
+// 分屏空的那一边 (新标签页) 列出已经开着、还没分屏的标签, 点一个放进来
+function showPicker(ctx, tab) {
+  const wc = tab.view.webContents;
+  if (!tab.pair) tab.picker = false; // 取消分屏了, 不用列了
+  if (wc.isLoading() || !isPage(wc.getURL(), 'home.html')) return;
+  const list = tab.picker
+    ? ctx.tabs.filter((t) => t !== tab && !t.pair).map((t) => ({ id: t.id, title: tabTitle(t), icon: t.icon }))
+    : [];
+  const json = JSON.stringify(list);
+  if (json === tab.pickJson) return; // 没变就不重画
+  tab.pickJson = json;
+  wc.executeJavaScript(`window.showTabs && showTabs(${json})`).catch(() => {});
+}
+
+function pickInto(ctx, tab, id) {
+  const other = partnerOf(ctx, tab);
+  const chosen = ctx.tabs.find((t) => t.id === id);
+  if (!tab.picker || !other || !chosen || chosen === tab || chosen.pair) return;
+  const before = ctx.tabs.indexOf(tab) < ctx.tabs.indexOf(other); // 空的那边在左边
+  const { ratio } = tab;
+  delete other.pair;
+  dropTab(ctx, tab);
+  pairUp(ctx, other, chosen, { ratio, before });
+}
+
+// 正在分屏显示的两个标签 [左, 右], 没分屏就是 null
+function shownPair(ctx) {
+  const tab = activeTab(ctx);
+  const other = tab && !tab.full && partnerOf(ctx, tab);
+  if (!other) return null;
+  return ctx.tabs.indexOf(tab) < ctx.tabs.indexOf(other) ? [tab, other] : [other, tab];
+}
+
+const bmShown = () => marks.bar && marks.list().length > 0;
+const topOf = () => BAR + (bmShown() ? BM_H : 0);
+
+function layout(ctx) {
+  if (ctx.win.isDestroyed()) return;
+  const TOP = topOf();
+  const [w, h] = ctx.win.getContentSize();
+  hideSuggest(ctx);
+  const tab = activeTab(ctx);
+  const pair = shownPair(ctx);
+  ctx.frames = null;
+  let shown = new Map();
+  if (pair) {
+    const ch = Math.max(0, h - TOP);
+    let left = Math.round((w - GAP) * pair[0].ratio);
+    left = Math.max(Math.min(MIN, (w - GAP) / 2), Math.min(w - GAP - MIN, left));
+    const l = { x: 0, y: TOP, width: left, height: ch };
+    const r = { x: left + GAP, y: TOP, width: Math.max(0, w - left - GAP), height: ch };
+    ctx.frames = { l, r, focus: pair[0] === tab ? 'l' : 'r' };
+    const inset = (f) => ({
+      x: f.x + EDGE, y: f.y + EDGE,
+      width: Math.max(0, f.width - 2 * EDGE), height: Math.max(0, f.height - 2 * EDGE),
+    });
+    shown = new Map([[pair[0], inset(l)], [pair[1], inset(r)]]);
+  } else if (tab) {
+    const top = tab.full ? 0 : TOP;
+    shown.set(tab, { x: 0, y: top, width: w, height: Math.max(0, h - top) });
+  }
+  for (const t of ctx.tabs) {
+    const box = shown.get(t);
+    t.view.setVisible(!!box);
+    if (box) t.view.setBounds(box);
+  }
+  updateFind(ctx);
+  updatePerm(ctx);
+  updatePwSave(ctx);
+  hidePwList(ctx);
+  const dp = ctx.panels.downloads;
+  if (dp?.shown) dp.view.setBounds(downloadsBox(ctx));
+}
+
+function go(ctx, text) {
+  const url = toUrl(text);
+  if (!url) return;
+  hideSuggest(ctx);
+  const tab = activeTab(ctx);
+  if (tab?.pwSave) {
+    tab.pwSave = null; // 自己去别的网页了: 存不存密码的小框不问了
+    updatePwSave(ctx);
+  }
+  pageOf(ctx).loadURL(url).catch(() => {}); // 打不开的在 did-fail-load 里管
+  pageOf(ctx).focus();
+}
+
+// 开新标签: 默认放最后; after 给了就放它右边; at 给了就放第几个; restore 是找回关掉的标签时的记录
+function addTab(ctx, url = HOME_URL, { background = false, after = null, at = null, restore = null } = {}) {
+  // nodeIntegrationInSubFrames: 网页里嵌的小网页也跑我们的小脚本 (不是给网页 Node, 网页照样什么都拿不到),
+  // 嵌在小框里的 Cookie 弹窗才拒绝得了; page-preload.js 在小框里什么都不做
+  const view = new WebContentsView({
+    webPreferences: { preload: path.join(__dirname, 'page-preload.js'), session: ctx.ses, nodeIntegrationInSubFrames: true },
+  });
+  const tab = { id: nextTabId++, view, icon: null, full: false, restoring: !!restore };
+  let i = ctx.tabs.length;
+  if (after && ctx.tabs.includes(after)) i = ctx.tabs.indexOf(after) + 1;
+  else if (at != null) i = at;
+  ctx.tabs.splice(safeIndex(ctx.tabs, i), 0, tab);
+  view.setVisible(false);
+  ctx.win.contentView.addChildView(view);
+  raisePanels(ctx); // 找字的框、下载列表还浮在最上面
+  wireTab(ctx, tab);
+  if (restore) {
+    // 网页打不开时这里也会报错, 那由 did-fail-load 换成提示页; 记录本身坏了才开首页
+    view.webContents.navigationHistory.restore(fixSnap(restore)).catch(() => {
+      if (!view.webContents.isDestroyed() && !view.webContents.navigationHistory.length()) view.webContents.loadURL(HOME_URL).catch(() => {});
+    });
+  } else {
+    view.webContents.loadURL(url).catch(() => {});
+  }
+  if (background) send(ctx);
+  else selectTab(ctx, tab.id);
+  return tab;
+}
+
+function selectTab(ctx, id) {
+  const tab = ctx.tabs.find((t) => t.id === id);
+  if (!tab) return;
+  ctx.active = id;
+  layout(ctx);
+  tab.view.webContents.focus();
+  send(ctx);
+}
+
+// ---- 找回关掉的标签页和窗口 (Chrome 那样一次找回一个, 先找回最后关的) ----
+const closed = []; // 最近关的在最后, 最多记 25 个; 程序退出就不记了
+
+function snapshot(tab) {
+  const h = tab.view.webContents.navigationHistory;
+  const entries = h.getAllEntries();
+  if (!entries.length || entries.every((e) => isPage(e.url, 'home.html'))) return null; // 空的新标签页不记
+  return { entries, index: h.getActiveIndex() };
+}
+function remember(item) {
+  closed.push(item);
+  if (closed.length > 25) closed.shift();
+}
+
+function reopenClosed() {
+  const item = closed.pop();
+  if (!item) return;
+  if (item.tabs) {
+    createWindow({ restore: item });
+    return;
+  }
+  let ctx = [...windows.values()].includes(item.ctx) ? item.ctx : focused() || windows.values().next().value;
+  if (!ctx) {
+    createWindow({ restore: { tabs: [item.tab], active: 0 } });
+    return;
+  }
+  addTab(ctx, null, { restore: item.tab, at: item.pos });
+  ctx.win.show();
+  ctx.win.focus();
+}
+
+function closeTab(ctx, id) {
+  const i = ctx.tabs.findIndex((t) => t.id === id);
+  if (i < 0) return;
+  if (ctx.tabs.length === 1) {
+    ctx.win.close(); // 最后一个标签关了, 窗口也关 (窗口的 close 里会记下来)
+    return;
+  }
+  const tab = ctx.tabs[i];
+  const snap = !ctx.private && snapshot(tab);
+  if (snap) remember({ tab: snap, ctx, pos: i });
+  const other = partnerOf(ctx, tab);
+  if (other) delete other.pair; // 分屏的一边关了, 另一边变回普通标签
+  dropTab(ctx, tab);
+  if (ctx.active === id) {
+    // 关的是正在看的: 分屏的就看另一边; 不然选它右边的, 没有就选左边的
+    selectTab(ctx, other ? other.id : ctx.tabs[Math.min(i, ctx.tabs.length - 1)].id);
+  } else {
+    layout(ctx);
+    send(ctx);
+  }
+}
+
+// 把标签从窗口里拿掉 (不记进找回列表)
+function dropTab(ctx, tab) {
+  refusePending(tab);
+  closeHung(tab);
+  ctx.tabs.splice(ctx.tabs.indexOf(tab), 1);
+  ctx.win.contentView.removeChildView(tab.view);
+  tab.view.webContents.close();
+}
+
+function stepTab(ctx, step) {
+  const i = ctx.tabs.indexOf(activeTab(ctx));
+  const n = ctx.tabs.length;
+  selectTab(ctx, ctx.tabs[(i + step + n) % n].id);
+}
+
+// ---- 分屏 ----
+// a 留在原地, b 挪到 a 旁边 (默认右边, before 就放左边) 并排, 然后用 b
+function pairUp(ctx, a, b, { ratio = 0.5, before = false } = {}) {
+  ctx.tabs.splice(ctx.tabs.indexOf(b), 1);
+  ctx.tabs.splice(ctx.tabs.indexOf(a) + (before ? 0 : 1), 0, b);
+  a.pair = b.id;
+  b.pair = a.id;
+  a.ratio = b.ratio = ratio;
+  selectTab(ctx, b.id);
+}
+
+// 右键一个标签选「分屏」: 跟正在看的那个并排;
+// 点的就是正在看的 (或正在看的已经分屏了): 右边开个新标签页, 能搜索, 也能挑一个已经开着的标签放进来
+function splitTab(ctx, tab) {
+  if (tab.pair) return;
+  const cur = activeTab(ctx);
+  if (tab !== cur && !cur.pair) {
+    pairUp(ctx, cur, tab);
+  } else {
+    const fresh = addTab(ctx, HOME_URL, { after: tab, background: true });
+    fresh.picker = true;
+    pairUp(ctx, tab, fresh);
+  }
+}
+
+function unsplit(ctx, tab) {
+  const other = partnerOf(ctx, tab);
+  delete tab.pair;
+  if (other) delete other.pair;
+  layout(ctx);
+  send(ctx);
+}
+
+function swapSides(ctx, tab) {
+  const other = partnerOf(ctx, tab);
+  if (!other) return;
+  const i = ctx.tabs.indexOf(tab);
+  const j = ctx.tabs.indexOf(other);
+  ctx.tabs[i] = other;
+  ctx.tabs[j] = tab;
+  layout(ctx);
+  send(ctx);
+}
+
+function setRatio(ctx, ratio) {
+  const pair = shownPair(ctx);
+  if (!pair || !(ratio > 0 && ratio < 1)) return;
+  pair[0].ratio = pair[1].ratio = ratio;
+  layout(ctx);
+  send(ctx);
+}
+
+// 右键标签弹出的菜单
+function tabMenu(ctx, id) {
+  const tab = ctx.tabs.find((t) => t.id === id);
+  if (!tab) return;
+  const items = tab.pair
+    ? [
+      { label: T.swapSides, click: () => swapSides(ctx, tab) },
+      { label: T.unsplit, click: () => unsplit(ctx, tab) },
+    ]
+    : [{ label: T.split, click: () => splitTab(ctx, tab) }];
+  items.push(
+    { type: 'separator' },
+    { label: T.reopenTab, accelerator: 'CmdOrCtrl+Shift+T', registerAccelerator: false, enabled: closed.length > 0, click: reopenClosed },
+    { label: T.closeTab, accelerator: 'CmdOrCtrl+W', registerAccelerator: false, click: () => closeTab(ctx, tab.id) },
+  );
+  Menu.buildFromTemplate(items).popup({ window: ctx.win });
+}
+
+// Ctrl+Tab 换标签, Cmd+1…9 (Windows 上 Ctrl+1…9) 跳到第几个
+function tabKeys(ctx, e, input) {
+  if (input.type !== 'keyDown') return;
+  if (input.control && !input.meta && !input.alt && input.key === 'Tab') {
+    stepTab(ctx, input.shift ? -1 : 1);
+    e.preventDefault();
+    return;
+  }
+  const mod = mac ? input.meta : input.control;
+  if (mod && !input.alt && input.key === '=') { // 菜单上写的是 Cmd 加号, 不按 Shift 的 Cmd = 也算
+    zoomTab(ctx, activeTab(ctx), 1);
+    e.preventDefault();
+    return;
+  }
+  if (mod && !input.shift && !input.alt && /^[1-9]$/.test(input.key)) {
+    const n = Number(input.key);
+    const tab = n === 9 ? ctx.tabs[ctx.tabs.length - 1] : ctx.tabs[n - 1];
+    if (tab) selectTab(ctx, tab.id);
+    e.preventDefault();
+  }
+}
+
+function wireTab(ctx, tab) {
+  const wc = tab.view.webContents;
+  const update = () => send(ctx);
+  for (const ev of ['did-stop-loading', 'page-title-updated']) {
+    wc.on(ev, update);
+  }
+  wc.on('did-start-loading', () => { tab.pickJson = null; update(); });
+  // 换了网页: 还没回答的权限询问算不允许
+  wc.on('did-start-navigation', (e) => {
+    if (e.isMainFrame && !e.isSameDocument && tab.permQ?.length) {
+      refusePending(tab);
+      updatePerm(ctx);
+    }
+  });
+  // 记进历史记录 (打不开的、自己的页面、刷新同一个网址都不记; 找回来的标签开头那一下也不记)
+  const record = (url) => {
+    if (ctx.private) return; // 无痕窗口不记
+    if (tab.restoring) {
+      tab.restoring = false;
+      tab.lastUrl = url;
+      return;
+    }
+    if (!isWeb(url) || url === tab.lastUrl) return;
+    tab.lastUrl = url;
+    tab.visit = hist.add(url, '', null);
+  };
+  wc.on('did-navigate', (_e, url, code) => {
+    if (ctx.sug?.from === wc) hideSuggest(ctx); // 在中间的搜索框里搜了, 提示收起
+    if (code > 0) record(url);
+    else tab.visit = null;
+    tab.icon = null;
+    if (tab.find) Object.assign(tab.find, { matches: 0, ordinal: 0, fresh: true }); // 换了网页, 找到的不算了
+    if (!isPage(url, 'home.html')) tab.picker = false; // 在空的那边搜了别的, 就不是挑标签了
+    setImmediate(() => tidyHistory(ctx, wc, url));
+    update();
+  });
+  wc.on('did-navigate-in-page', (_e, url, mainFrame) => {
+    const m = mainFrame && isPage(url, 'home.html') && /#pick-(\d+)$/.exec(url);
+    if (m) setImmediate(() => pickInto(ctx, tab, Number(m[1])));
+    else {
+      if (mainFrame) record(url);
+      update();
+    }
+  });
+  wc.on('page-favicon-updated', (_e, icons) => {
+    tab.icon = icons.find((u) => /^(https?|data):/i.test(u)) || null;
+    if (tab.visit && tab.icon && !tab.icon.startsWith('data:')) hist.update(tab.visit, { icon: tab.icon });
+    update();
+  });
+  wc.on('page-title-updated', (_e, title) => {
+    if (tab.visit) hist.update(tab.visit, { title });
+  });
+
+  // 分屏时点了另一边: 地址栏、按钮改管那一边
+  wc.on('focus', () => {
+    if (ctx.active === tab.id || !shownPair(ctx)?.includes(tab)) return;
+    ctx.active = tab.id;
+    layout(ctx);
+    send(ctx);
+  });
+
+  // 打不开的网页换成自己的提示页 (Electron 自己只给一片白)
+  wc.on('did-fail-load', (_e, code, _desc, url, mainFrame) => {
+    if (!mainFrame || code === -3 || isPage(url, 'error.html')) return;
+    wc.loadFile(path.join(UI, 'error.html'), { query: { code: String(code), url } }).catch(() => {});
+  });
+
+  // 网页崩溃了 (或者被系统、活动监视器停掉了): Electron 自己也只剩一片白, 换成提示页, 点「重新加载」再开
+  wc.on('render-process-gone', (_e, d) => {
+    closeHung(tab);
+    if (d.reason === 'clean-exit' || quitting || wc.isDestroyed()) return;
+    const url = wc.getURL();
+    if (isPage(url, 'error.html')) return; // 提示页自己都开不了, 别一直试
+    const code = d.reason === 'oom' ? 'oom' : 'crash';
+    wc.loadFile(path.join(UI, 'error.html'), { query: { code, url } }).catch(() => {});
+  });
+
+  // 网页卡住了: 像 Chrome 那样问等一等还是退出网页; 自己好了就不问了
+  wc.on('unresponsive', () => askHung(ctx, tab));
+  wc.on('responsive', () => closeHung(tab));
+
+  // 网页要开新窗口: 登录那种小窗口照开, 别的开成新标签 (放在它右边)
+  wc.setWindowOpenHandler(({ url, disposition }) => {
+    if (disposition === 'new-window') {
+      return { action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true } };
+    }
+    if (/^https?:/i.test(url)) addTab(ctx, url, { background: disposition === 'background-tab', after: tab });
+    return { action: 'deny' };
+  });
+
+  // 视频全屏时网页盖住整个窗口
+  wc.on('enter-html-full-screen', () => { tab.full = true; layout(ctx); send(ctx); });
+  wc.on('leave-html-full-screen', () => { tab.full = false; layout(ctx); send(ctx); });
+
+  wc.on('before-input-event', (e, input) => tabKeys(ctx, e, input));
+
+  // 网页里点右键
+  wc.on('context-menu', (_e, params) => {
+    const items = pageMenu(ctx, tab, params);
+    if (items.length) Menu.buildFromTemplate(items).popup({ window: ctx.win, frame: params.frame || undefined });
+  });
+
+  // 找字: 找到几个、现在是第几个
+  wc.on('found-in-page', (_e, r) => {
+    if (!tab.find) return;
+    tab.find.matches = r.matches;
+    tab.find.ordinal = r.activeMatchOrdinal;
+    if (tab === activeTab(ctx)) updateFind(ctx);
+  });
+
+  // 按住 Ctrl 滚鼠标滚轮放大缩小; 触控板两指捏合也能放大
+  wc.on('zoom-changed', (_e, dir) => zoomTab(ctx, tab, dir === 'in' ? 1 : -1));
+  wc.setVisualZoomLevelLimits(1, 3).catch(() => {});
+}
+
+// 提示页跟它代表的网页, 后退记录里只留一条: 网页崩溃、刷新打不开换成提示页时, 去掉前面原来那条;
+// 在提示页上重新加载好了, 去掉前面的提示页 (不然点后退又回到提示页)
+const errorFor = (u) => isPage(u, 'error.html') && new URL(u).searchParams.get('url');
+function tidyHistory(ctx, wc, url) {
+  if (wc.isDestroyed()) return;
+  const h = wc.navigationHistory;
+  const i = h.getActiveIndex();
+  if (i < 1 || h.getEntryAtIndex(i)?.url !== url) return;
+  const prev = h.getEntryAtIndex(i - 1)?.url || '';
+  const same = isPage(url, 'error.html') ? prev === errorFor(url) : errorFor(prev) === url;
+  if (same && h.removeEntryAtIndex(i - 1)) send(ctx);
+}
+
+// 网页卡住时问一下 (只问看得见的那个; 在后面的标签卡住了不打扰)
+function askHung(ctx, tab) {
+  const wc = tab.view.webContents;
+  const shown = tab === activeTab(ctx) || shownPair(ctx)?.includes(tab);
+  if (tab.hung || !shown || ctx.win.isDestroyed() || wc.isDestroyed()) return;
+  const ac = new AbortController();
+  tab.hung = ac;
+  let host = '';
+  try { host = new URL(wc.getURL()).host; } catch { /* 没有网址就不写 */ }
+  dialog.showMessageBox(ctx.win, {
+    type: 'warning', message: T.hung, detail: host,
+    buttons: [T.wait, T.exitPage], defaultId: 0, cancelId: 0, signal: ac.signal,
+  }).then(({ response }) => {
+    if (tab.hung !== ac) return;
+    tab.hung = null;
+    if (response === 1 && !wc.isDestroyed()) wc.forcefullyCrashRenderer(); // 停掉以后换成崩溃的提示页
+  }).catch(() => {});
+}
+function closeHung(tab) {
+  const ac = tab.hung;
+  tab.hung = null;
+  ac?.abort();
+}
+
+// 自己的页面 (工具栏、浮着的小框) 崩溃了就重新加载, 不然窗口上面一片空白; 一分钟最多三次, 免得一直崩一直加载
+function reviveOnCrash(wc, before = () => {}) {
+  const times = [];
+  wc.on('render-process-gone', (_e, d) => {
+    if (d.reason === 'clean-exit' || quitting || wc.isDestroyed()) return;
+    const now = Date.now();
+    while (times.length && now - times[0] > 60000) times.shift();
+    if (times.length >= 3) return;
+    times.push(now);
+    before();
+    wc.reload();
+  });
+}
+
+// ---- 网页里点右键的菜单 (跟 Chrome 差不多: 点在链接、图片、选中的字、输入框上各有不同) ----
+function pageMenu(ctx, tab, p) {
+  const wc = tab.view.webContents;
+  const items = [];
+  const sep = () => { if (items.length && items[items.length - 1].type !== 'separator') items.push({ type: 'separator' }); };
+  const label = (t) => (mac ? t : t.replace(/&/g, '&&')); // Windows 菜单里 & 有别的意思
+  const web = (u) => /^https?:/i.test(u);
+
+  if (p.isEditable && p.misspelledWord && p.dictionarySuggestions.length) {
+    for (const word of p.dictionarySuggestions.slice(0, 5)) {
+      items.push({ label: label(word), click: () => wc.replaceMisspelling(word) });
+    }
+    sep();
+  }
+  if (p.linkURL && web(p.linkURL)) {
+    items.push(
+      { label: T.openLinkTab, click: () => addTab(ctx, p.linkURL, { after: tab, background: true }) },
+      ...(ctx.private ? [] : [{ label: T.openLinkPrivate, click: () => openPrivate(p.linkURL) }]),
+      { label: T.copyLink, click: () => clipboard.writeText(cleanUrl(p.linkURL)) },
+    );
+    sep();
+  }
+  if (p.mediaType === 'image' && p.srcURL) {
+    if (web(p.srcURL)) items.push({ label: T.openImageTab, click: () => addTab(ctx, p.srcURL, { after: tab, background: true }) });
+    items.push(
+      { label: T.saveImage, click: () => { dl.askWhere.add(p.srcURL); wc.downloadURL(p.srcURL); } },
+      { label: T.copyImage, click: () => wc.copyImageAt(p.x, p.y) },
+    );
+    if (web(p.srcURL)) items.push({ label: T.copyImageLink, click: () => clipboard.writeText(cleanUrl(p.srcURL)) });
+    sep();
+  }
+  const m = T.menu;
+  const f = p.editFlags;
+  const text = p.selectionText.trim().replace(/\s+/g, ' ');
+  if (p.isEditable) {
+    items.push(
+      { label: m.cut, enabled: f.canCut, click: () => wc.cut() },
+      { label: m.copy, enabled: f.canCopy, click: () => wc.copy() },
+      { label: m.paste, enabled: f.canPaste, click: () => wc.paste() },
+      { label: m.selectAll, enabled: f.canSelectAll, click: () => wc.selectAll() },
+    );
+  } else if (text) {
+    const short = text.length > 20 ? text.slice(0, 20) + '…' : text;
+    items.push(
+      { label: m.copy, click: () => wc.copy() },
+      { label: label(T.searchFor.replace('%s', short)), click: () => addTab(ctx, toUrl.SEARCH + encodeURIComponent(text), { after: tab }) },
+    );
+  } else if (!items.length) {
+    const h = wc.navigationHistory;
+    items.push(
+      { label: T.back, enabled: h.canGoBack(), click: () => h.goBack() },
+      { label: T.fwd, enabled: h.canGoForward(), click: () => h.goForward() },
+      { label: T.reload, click: () => wc.reload() },
+      { type: 'separator' },
+      { label: T.print, click: () => wc.print() },
+    );
+  }
+  if (items[items.length - 1]?.type === 'separator') items.pop();
+  return items;
+}
+
+// ---- 浮在网页上面的小窗: 找字的框、下载列表 ----
+const panelOwner = new Map(); // 小窗的 webContents 编号 -> { ctx, name }
+
+function panelOf(ctx, name) {
+  if (ctx.panels[name]) return ctx.panels[name];
+  const view = new WebContentsView({ webPreferences: { preload: path.join(__dirname, 'panel-preload.js') } });
+  const p = { view, name, shown: false, ready: false, last: null, select: false, height: 0, hiddenAt: 0 };
+  ctx.panels[name] = p;
+  view.setBorderRadius(10);
+  view.setVisible(false);
+  ctx.win.contentView.addChildView(view);
+  const wc = view.webContents;
+  panelOwner.set(wc.id, { ctx, name });
+  // 新建的小窗一开始会把键盘焦点抢过去 (系统的做法): 不用打字的, 把焦点还回去
+  const before = webContents.getFocusedWebContents();
+  const born = Date.now();
+  wc.on('focus', () => {
+    let back = null;
+    if (name === 'pwlist') back = ctx.pwFor?.tab.view.webContents; // 账号列表永远不拿焦点, 光标留在登录框里
+    else if (!p.focusOk && Date.now() - born < 2000) back = before;
+    if (back && !back.isDestroyed()) back.focus();
+  });
+  wc.on('will-navigate', (e) => e.preventDefault());
+  wc.setWindowOpenHandler(() => ({ action: 'deny' }));
+  wc.on('did-finish-load', () => {
+    p.ready = true;
+    if (p.last) wc.send('panel', { ...p.last, select: p.select });
+    if (p.shown && p.select) wc.focus();
+    p.select = false;
+  });
+  wc.on('before-input-event', (e, input) => tabKeys(ctx, e, input));
+  reviveOnCrash(wc, () => { p.ready = false; }); // 重新加载好了 did-finish-load 再把内容发过去
+  // 下载列表、书签的小框: 点到别处就收起来
+  if (name === 'downloads') {
+    wc.on('blur', () => {
+      if (!p.shown) return;
+      hidePanel(p);
+      p.hiddenAt = Date.now();
+    });
+  }
+  if (name === 'bookmark') wc.on('blur', () => closeBubble(ctx));
+  if (name === 'site') {
+    wc.on('blur', () => {
+      if (!p.shown) return;
+      hidePanel(p);
+      p.hiddenAt = Date.now();
+    });
+  }
+  wc.loadFile(path.join(UI, name + '.html'), ctx.private ? { query: { private: '1' } } : {});
+  return p;
+}
+
+function tellPanel(p, data, select = false) {
+  p.last = data;
+  if (select) p.focusOk = true;
+  if (!p.ready) {
+    p.select = p.select || select;
+    return;
+  }
+  p.view.webContents.send('panel', { ...data, select });
+  if (select) p.view.webContents.focus();
+}
+
+function showPanel(ctx, p, box) {
+  if (!p.shown) ctx.win.contentView.addChildView(p.view); // 放到最上面
+  p.view.setBounds(box);
+  p.view.setVisible(true);
+  p.shown = true;
+}
+function hidePanel(p) {
+  p.view.setVisible(false);
+  p.shown = false;
+}
+function raisePanels(ctx) {
+  for (const p of Object.values(ctx.panels)) if (p.shown) ctx.win.contentView.addChildView(p.view);
+}
+
+// ---- 在网页里找字 (Cmd+F): 正在看的网页右上角浮一个小框 ----
+const FIND_W = 380;
+const FIND_H = 48;
+
+function updateFind(ctx, select = false) {
+  const tab = activeTab(ctx);
+  const fp = ctx.panels.findbar;
+  if (!tab || !tab.find || tab.full) {
+    if (fp?.shown) hidePanel(fp);
+    return;
+  }
+  const p = fp || panelOf(ctx, 'findbar');
+  const b = tab.view.getBounds();
+  const width = Math.min(FIND_W, Math.max(0, b.width - 16));
+  showPanel(ctx, p, { x: b.x + b.width - width - 16, y: b.y + 8, width, height: FIND_H });
+  const { text, matches, ordinal } = tab.find;
+  tellPanel(p, { tab: tab.id, text, matches, ordinal }, select);
+}
+
+function openFind(ctx) {
+  const tab = activeTab(ctx);
+  tab.find = tab.find || { text: '', matches: 0, ordinal: 0 };
+  updateFind(ctx, true);
+}
+
+function findText(ctx, text) {
+  const tab = activeTab(ctx);
+  if (!tab.find) return;
+  const wc = tab.view.webContents;
+  tab.find.text = text;
+  tab.find.fresh = false;
+  if (text) {
+    wc.findInPage(text, { findNext: true }); // Electron 的说法: findNext 为 true 是「新开一次查找」
+  } else {
+    wc.stopFindInPage('clearSelection');
+    Object.assign(tab.find, { matches: 0, ordinal: 0 });
+    updateFind(ctx);
+  }
+}
+
+function findStep(ctx, forward) {
+  const tab = activeTab(ctx);
+  if (!tab.find || !tab.find.text) {
+    openFind(ctx);
+    return;
+  }
+  const fresh = tab.find.fresh;
+  tab.find.fresh = false;
+  tab.view.webContents.findInPage(tab.find.text, { forward, findNext: !!fresh });
+}
+
+function closeFind(ctx) {
+  const tab = activeTab(ctx);
+  if (!tab.find) return;
+  tab.find = null;
+  tab.view.webContents.stopFindInPage('keepSelection');
+  updateFind(ctx);
+  tab.view.webContents.focus();
+}
+
+// ---- 放大缩小 ----
+function zoomTab(ctx, tab, dir) {
+  const wc = tab?.view.webContents;
+  // 自己的页面 (首页、打不开的提示页) 不缩放: 它们跟工具栏同一个来源, 会连工具栏一起变大
+  if (!wc || wc.getURL().startsWith('file:')) return;
+  wc.setZoomFactor(dir === 0 ? 1 : stepZoom(wc.getZoomFactor(), dir));
+  send(ctx);
+}
+
+// ---- 下载列表 (工具栏右边的下载按钮点开) ----
+const DL_W = 360;
+
+function downloadsBox(ctx) {
+  const [w] = ctx.win.getContentSize();
+  const right = Math.min(w - 8, ctx.dlRight || w - 8);
+  const p = ctx.panels.downloads;
+  return { x: Math.max(8, right - DL_W), y: BAR - 4, width: DL_W, height: Math.max(56, Math.min(480, p?.height || 120)) };
+}
+
+function toggleDownloads(ctx, right) {
+  const p = panelOf(ctx, 'downloads');
+  // 点按钮时列表正开着: 那一下先让列表收起来了 (blur), 别又马上打开
+  if (p.shown || Date.now() - p.hiddenAt < 400) {
+    hidePanel(p);
+    return;
+  }
+  if (right) ctx.dlRight = right;
+  showPanel(ctx, p, downloadsBox(ctx));
+  tellPanel(p, { items: dl.items() }, true);
+}
+
+// 下载有变化: 告诉每个窗口的下载按钮和下载列表 (变得太快时最多 0.2 秒一次)
+let dlTimer = null;
+function downloadsChanged() {
+  if (dlTimer) return;
+  dlTimer = setTimeout(() => {
+    dlTimer = null;
+    const sum = dl.summary();
+    const items = dl.items();
+    for (const ctx of windows.values()) {
+      if (ctx.win.isDestroyed()) continue;
+      ctx.win.webContents.send('downloads', sum);
+      const p = ctx.panels.downloads;
+      if (p) tellPanel(p, { items });
+    }
+  }, 200);
+}
+
+ipcMain.on('panel', (e, action, arg) => {
+  const o = panelOwner.get(e.sender.id);
+  if (!o || o.ctx.win.isDestroyed()) return;
+  const { ctx, name } = o;
+  if (name === 'findbar') {
+    if (action === 'text') findText(ctx, String(arg));
+    else if (action === 'next') findStep(ctx, true);
+    else if (action === 'prev') findStep(ctx, false);
+    else if (action === 'close') closeFind(ctx);
+  } else if (name === 'pwsave') {
+    if (action === 'save' || action === 'no') answerPw(ctx, action === 'save', arg);
+    else if (action === 'size') {
+      const p = ctx.panels.pwsave;
+      const b = p.view.getBounds();
+      p.view.setBounds({ ...b, height: Math.max(100, Math.min(320, Number(arg) || b.height)) });
+    }
+  } else if (name === 'pwlist') {
+    if (action === 'pick') pickPw(ctx, arg);
+  } else if (name === 'perm') {
+    if (action === 'allow' || action === 'block') answerPerm(ctx, action === 'allow');
+  } else if (name === 'site') {
+    if (action === 'size') {
+      const p = ctx.panels.site;
+      const b = p.view.getBounds();
+      p.view.setBounds({ ...b, height: Math.max(60, Math.min(480, Number(arg) || b.height)) });
+    } else siteChange(ctx, action, arg);
+  } else if (name === 'bookmark') {
+    const p = ctx.panels.bookmark;
+    if (action === 'title') p.title = String(arg);
+    else if (action === 'done') closeBubble(ctx);
+    else if (action === 'remove') closeBubble(ctx, true);
+  } else if (name === 'suggest') {
+    const row = ctx.sug?.shown && ctx.sug.rows[Number(arg)];
+    if (action === 'pick' && row) {
+      hideSuggest(ctx);
+      openUrl(ctx, row.url, 'here');
+    }
+  } else if (name === 'downloads') {
+    const p = ctx.panels.downloads;
+    if (action === 'size') {
+      p.height = Number(arg) || 0;
+      if (p.shown) p.view.setBounds(downloadsBox(ctx));
+    } else if (action === 'open') {
+      dl.open(Number(arg));
+      hidePanel(p);
+    } else if (action === 'show') {
+      dl.show(Number(arg));
+      hidePanel(p);
+    } else if (action === 'cancel') {
+      dl.cancel(Number(arg));
+    } else if (action === 'close') {
+      hidePanel(p);
+      pageOf(ctx).focus();
+    }
+  }
+});
+
+// ---- 书签: 地址栏右边的星星, 工具栏下面的书签栏 ----
+const BUB_W = 320;
+const BUB_H = 142;
+
+function bookmarksChanged() {
+  for (const ctx of windows.values()) {
+    if (ctx.win.isDestroyed()) continue;
+    layout(ctx);
+    send(ctx);
+    for (const t of ctx.tabs) {
+      if (isPage(t.view.webContents.getURL(), 'bookmarks.html')) t.view.webContents.send('page', 'changed');
+    }
+  }
+  const item = Menu.getApplicationMenu()?.getMenuItemById('bmbar');
+  if (item) item.checked = marks.bar;
+}
+
+// 点星星 (或 Cmd+D): 还没加就加上, 然后在星星下面弹个小框能改名字、能删
+function starTab(ctx, rect) {
+  const tab = activeTab(ctx);
+  const wc = tab.view.webContents;
+  const url = wc.getURL();
+  if (!isWeb(url)) return;
+  const p = panelOf(ctx, 'bookmark');
+  if (p.shown || Date.now() - p.hiddenAt < 400) { // 小框开着时点星星: 收起来
+    closeBubble(ctx);
+    return;
+  }
+  let b = marks.find(url);
+  const added = !b;
+  if (!b) {
+    b = marks.add(url, wc.getTitle() || url, tab.icon && !tab.icon.startsWith('data:') ? tab.icon : null);
+    bookmarksChanged();
+  }
+  openBubble(ctx, b, rect, added);
+}
+
+function openBubble(ctx, b, rect, added) {
+  const p = panelOf(ctx, 'bookmark');
+  const [w] = ctx.win.getContentSize();
+  const right = Number(rect?.right) || w - 8;
+  const x = Math.max(8, Math.min(w - BUB_W - 8, Math.round(right - BUB_W + 8)));
+  const y = Math.round(Number(rect?.bottom) || BAR - 4) + 4;
+  p.bookmark = b.id;
+  p.title = null;
+  showPanel(ctx, p, { x, y, width: BUB_W, height: BUB_H });
+  tellPanel(p, { title: b.title, added }, true);
+}
+
+function closeBubble(ctx, remove = false) {
+  const p = ctx.panels.bookmark;
+  if (!p?.shown) return;
+  hidePanel(p);
+  p.hiddenAt = Date.now();
+  if (remove) marks.remove(p.bookmark);
+  else if (p.title != null) marks.edit(p.bookmark, { title: p.title });
+  bookmarksChanged();
+}
+
+function openUrl(ctx, url, how) {
+  if (!isWeb(url)) return;
+  if (how === 'tab') addTab(ctx, url, { after: activeTab(ctx), background: true });
+  else {
+    pageOf(ctx).loadURL(url).catch(() => {});
+    pageOf(ctx).focus();
+  }
+}
+
+// 书签栏上右键一个书签
+function bookmarkMenu(ctx, id, rect) {
+  const b = marks.get(id);
+  if (!b) return;
+  Menu.buildFromTemplate([
+    { label: T.open, click: () => openUrl(ctx, b.url, 'here') },
+    { label: T.openNewTab, click: () => openUrl(ctx, b.url, 'tab') },
+    { type: 'separator' },
+    { label: T.edit, click: () => openBubble(ctx, b, rect, false) },
+    { label: T.remove, click: () => { marks.remove(id); bookmarksChanged(); } },
+  ]).popup({ window: ctx.win });
+}
+
+// 书签栏放不下的, 点最右边的 » 列出来
+function moreMenu(ctx, ids, rect) {
+  const items = ids.map((id) => marks.get(id)).filter(Boolean).map((b) => ({
+    label: b.title.length > 60 ? b.title.slice(0, 60) + '…' : b.title,
+    click: () => openUrl(ctx, b.url, 'here'),
+  }));
+  if (items.length) {
+    Menu.buildFromTemplate(items).popup({ window: ctx.win, x: Math.round(rect?.left || 0), y: Math.round(rect?.bottom || topOf()) });
+  }
+}
+
+ipcMain.on('bm', (e, action, id, arg) => {
+  const ctx = windows.get(e.sender.id);
+  if (!ctx) return;
+  if (action === 'star') starTab(ctx, arg);
+  else if (action === 'open') openUrl(ctx, marks.get(Number(id))?.url, arg === 'tab' ? 'tab' : 'here');
+  else if (action === 'menu') bookmarkMenu(ctx, Number(id), arg);
+  else if (action === 'more') moreMenu(ctx, Array.isArray(id) ? id.map(Number) : [], arg);
+  else if (action === 'move') {
+    marks.move(Number(id), Number(arg));
+    bookmarksChanged();
+  }
+});
+
+// ---- 地址栏打字时下面列出来的提示 ----
+const SEARCH = toUrl.SEARCH;
+// DuckDuckGo 给的搜索建议 (边打边问; 测试时不连它, 用假的)
+let remoteSuggest = async (text, signal) => {
+  const u = 'https://duckduckgo.com/ac/?type=list&q=' + encodeURIComponent(text);
+  const r = await net.fetch(u, { signal, credentials: 'omit' });
+  return r.ok ? parseSuggest(await r.text()) : [];
+};
+if (SHOT && !process.env.BROWSER_SHOT_SEARCH) remoteSuggest = async (text) => [text + ' 规则', text + ' 在线'];
+
+const SUG_ROW = 36;
+
+// 第一行是回车会做的 (搜打的字, 或者打开打的网址), 下面是 DuckDuckGo 的搜索建议;
+// 不列打开过的网页和书签 (用户不要这种「记着你以前看过什么」的提示)
+function suggestRows(text, remote) {
+  const first = toUrl(text);
+  const rows = [first.startsWith(SEARCH)
+    ? { kind: 'search', text, url: first, fill: text }
+    : { kind: 'url', text: first, url: first, fill: text }];
+  for (const r of remote) {
+    if (rows.length >= 10) break;
+    if (r.trim().toLowerCase() === text.trim().toLowerCase()) continue;
+    rows.push({ kind: 'search', text: r, url: toUrl(r), fill: r });
+  }
+  return rows;
+}
+
+// 提示是给哪个框的: from 是 null 就是地址栏 (工具栏), 不然是新标签页中间搜索框所在的网页
+function tellFills(ctx, fills) {
+  const s = ctx.sug;
+  if (s?.from) {
+    if (!s.from.isDestroyed()) s.from.send('page', { suggest: fills });
+  } else if (!ctx.win.isDestroyed()) {
+    ctx.win.webContents.send('suggest', fills);
+  }
+}
+
+function suggest(ctx, text, box, from = null) {
+  const s = ctx.sug || (ctx.sug = { rows: [], remote: [], remoteFor: '', from: null });
+  if (s.from !== from) {
+    if (s.shown) tellFills(ctx, []); // 原来那个框的提示收掉
+    s.from = from;
+  }
+  clearTimeout(s.timer);
+  s.abort?.abort();
+  s.text = String(text || '');
+  if (box) s.box = box;
+  if (!s.text.trim()) {
+    hideSuggest(ctx);
+    return;
+  }
+  // 新的建议回来以前, 先接着用上一次的里面还对得上的
+  if (!s.text.toLowerCase().startsWith(s.remoteFor.toLowerCase())) s.remote = [];
+  s.remote = s.remote.filter((r) => r.toLowerCase().startsWith(s.text.toLowerCase()));
+  showSuggest(ctx);
+  if (/^https?:\/\//i.test(s.text)) return; // 打的是完整网址, 不用问
+  const text0 = s.text;
+  s.timer = setTimeout(async () => {
+    const ac = new AbortController();
+    s.abort = ac;
+    try {
+      const list = await remoteSuggest(text0, ac.signal);
+      if (s.text !== text0 || !s.shown) return;
+      s.remote = list;
+      s.remoteFor = text0;
+      showSuggest(ctx);
+    } catch {
+      // 没网、太慢就算了
+    }
+  }, 120);
+}
+
+function showSuggest(ctx) {
+  const s = ctx.sug;
+  s.rows = suggestRows(s.text, s.remote);
+  s.shown = true;
+  tellFills(ctx, s.rows.map((r) => r.fill));
+  const p = panelOf(ctx, 'suggest');
+  const b = s.box || { left: 200, bottom: 76, width: 600 };
+  showPanel(ctx, p, {
+    x: Math.round(b.left), y: Math.round(b.bottom) + 4,
+    width: Math.round(b.width), height: s.rows.length * SUG_ROW + 14,
+  });
+  tellPanel(p, { rows: s.rows.map(({ kind, text }) => ({ kind, text })), sel: 0, q: s.text });
+}
+
+function hideSuggest(ctx) {
+  const s = ctx.sug;
+  if (!s?.shown) return;
+  s.shown = false;
+  clearTimeout(s.timer);
+  s.abort?.abort();
+  const p = ctx.panels.suggest;
+  if (p) hidePanel(p);
+  tellFills(ctx, []);
+}
+
+ipcMain.on('suggest', (e, action, arg, box) => {
+  const ctx = windows.get(e.sender.id);
+  if (!ctx) return;
+  if (action === 'text') suggest(ctx, arg, box, null);
+  else if (action === 'sel' && ctx.sug?.shown) {
+    const p = ctx.panels.suggest;
+    if (p) tellPanel(p, { sel: Number(arg) });
+  }
+});
+
+// ---- 历史记录页、书签管理页 (自己的页面, 开在标签里) ----
+function openPage(ctx, name) {
+  const tab = ctx.tabs.find((t) => isPage(t.view.webContents.getURL(), name));
+  if (tab) selectTab(ctx, tab.id);
+  else addTab(ctx, pageUrl(name));
+}
+
+function ctxOfPage(wc) {
+  for (const ctx of windows.values()) if (ctx.tabs.some((t) => t.view.webContents === wc)) return ctx;
+  return null;
+}
+
+ipcMain.handle('page', async (e, action, arg) => {
+  if (!e.senderFrame || e.senderFrame !== e.sender.mainFrame) return undefined; // 只认最外层的网页
+  const url = e.senderFrame.url;
+  if (isPage(url, 'home.html')) {
+    // 新标签页中间的搜索框: 跟地址栏一样的提示, 列在搜索框下面
+    const where = tabOfWc(e.sender);
+    if (!where) return undefined;
+    const { ctx, tab } = where;
+    if (action === 'suggest') {
+      const r = arg?.box;
+      const b = tab.view.getBounds();
+      const box = r && { left: b.x + Number(r.left), bottom: b.y + Number(r.bottom), width: Number(r.width) };
+      suggest(ctx, String(arg?.text || ''), box, e.sender);
+    } else if (action === 'suggestSel' && ctx.sug?.shown && ctx.sug.from === e.sender) {
+      const p = ctx.panels.suggest;
+      if (p) tellPanel(p, { sel: Number(arg) });
+    } else if (action === 'suggestHide' && ctx.sug?.from === e.sender) {
+      hideSuggest(ctx);
+    }
+    return undefined;
+  }
+  if (isPage(url, 'history.html')) {
+    if (action === 'list') return hist.list({ q: String(arg?.q || ''), before: Number(arg?.before) || Infinity });
+    if (action === 'remove') return hist.remove(Number(arg));
+    if (action === 'clear') {
+      const win = ctxOfPage(e.sender)?.win;
+      const r = await dialog.showMessageBox(win, {
+        type: 'question', message: T.clearAsk, buttons: [T.clear, T.cancel], defaultId: 0, cancelId: 1,
+      });
+      if (r.response === 0) hist.clear();
+      return r.response === 0;
+    }
+  }
+  if (isPage(url, 'passwords.html')) {
+    if (action === 'list') return pwds.list().map((x) => ({ ...x, host: new URL(x.origin).host }));
+    if (action === 'remove') {
+      const one = pwds.list().find((x) => x.id === Number(arg));
+      if (!one) return false;
+      const r = await dialog.showMessageBox(ctxOfPage(e.sender)?.win, {
+        type: 'question', message: T.removePwAsk.replace('%s', new URL(one.origin).host), buttons: [T.remove, T.cancel], defaultId: 0, cancelId: 1,
+      });
+      if (r.response !== 0) return false;
+      pwds.remove(one.id);
+      return true;
+    }
+    if (action === 'reveal' || action === 'copy') {
+      if (!(await unlock())) return null;
+      let login = null;
+      try {
+        login = pwds.get(Number(arg));
+      } catch {
+        return null;
+      }
+      if (!login) return null;
+      if (action === 'copy') {
+        clipboard.writeText(login.password);
+        return true;
+      }
+      return login.password;
+    }
+    return null;
+  }
+  if (isPage(url, 'bookmarks.html')) {
+    if (action === 'list') return marks.list();
+    if (action === 'edit') marks.edit(Number(arg?.id), { title: arg?.title, url: arg?.url });
+    else if (action === 'remove') marks.remove(Number(arg));
+    else if (action === 'move') marks.move(Number(arg?.id), Number(arg?.to));
+    else return null;
+    bookmarksChanged();
+    return true;
+  }
+  return null;
+});
+
+// ---- 下次打开接着上次的标签 ----
+const MAX_ENTRIES = 50;
+
+// 自己的页面换了地方 (程序挪了位置) 也能找回来; 打不开的提示页换回原来的网址, 找回来时再试一次
+function fixEntry(e) {
+  if (!e.url.startsWith('file:')) return e;
+  const name = OWN_PAGES.find((n) => e.url.split(/[?#]/)[0].endsWith('/ui/' + n));
+  if (!name) return e;
+  if (name === 'error.html') {
+    const orig = new URL(e.url).searchParams.get('url');
+    return isWeb(orig) ? { url: orig, title: e.title } : { url: HOME_URL, title: '' };
+  }
+  const rest = e.url.slice(e.url.split(/[?#]/)[0].length);
+  return { ...e, url: pageUrl(name) + rest };
+}
+function fixSnap(snap) {
+  const entries = snap.entries.filter((e) => e && typeof e.url === 'string').map(fixEntry);
+  if (!entries.length) return { entries: [{ url: HOME_URL, title: '' }], index: 0 };
+  return { entries, index: Math.max(0, Math.min(entries.length - 1, snap.index | 0)) };
+}
+
+function sessionTab(tab) {
+  const h = tab.view.webContents.navigationHistory;
+  let entries = h.getAllEntries();
+  let index = h.getActiveIndex();
+  if (!entries.length) return null;
+  if (entries.length > MAX_ENTRIES) {
+    const start = Math.max(0, Math.min(index - MAX_ENTRIES / 2, entries.length - MAX_ENTRIES));
+    entries = entries.slice(start, start + MAX_ENTRIES);
+    index -= start;
+  }
+  return { entries: entries.map(({ url, title, pageState }) => ({ url, title, pageState })), index };
+}
+
+function sessionData() {
+  const wins = [...windows.values()].filter((c) => !c.win.isDestroyed() && c.tabs.length && !c.private);
+  return {
+    windows: wins.map((c) => ({
+      bounds: c.win.getNormalBounds(),
+      max: c.win.isMaximized(),
+      tabs: c.tabs.map(sessionTab),
+      active: Math.max(0, c.tabs.indexOf(activeTab(c))),
+      pairs: c.tabs
+        .filter((t) => t.pair && c.tabs.indexOf(t) < c.tabs.indexOf(partnerOf(c, t)))
+        .map((t) => [c.tabs.indexOf(t), c.tabs.indexOf(partnerOf(c, t)), t.ratio]),
+    })),
+  };
+}
+
+let sessionTimer = null;
+function saveSessionSoon() {
+  if (quitting || !sessionStore || sessionTimer) return;
+  sessionTimer = setTimeout(saveSessionNow, 1000);
+}
+function saveSessionNow() {
+  clearTimeout(sessionTimer);
+  sessionTimer = null;
+  if (quitting || !sessionStore) return;
+  sessionStore.data = sessionData();
+  sessionStore.save();
+  sessionStore.flush();
+}
+
+// 窗口放回原来的地方 (屏幕换了、原来的地方看不见了就不放)
+function onScreen(b) {
+  if (!b || !(b.width > 0)) return null;
+  const ok = screen.getAllDisplays().some(({ workArea: a }) =>
+    b.x < a.x + a.width - 50 && b.x + b.width > a.x + 50 && b.y >= a.y - 10 && b.y < a.y + a.height - 50);
+  return ok ? b : { width: b.width, height: b.height };
+}
+
+function restoreSession(data) {
+  const list = (data?.windows || []).filter((w) => Array.isArray(w.tabs) && w.tabs.length);
+  return list.map((w) => createWindow({ restore: { ...w, bounds: onScreen(w.bounds) } }));
+}
+
+// ---- 网站要权限 (摄像头、麦克风、位置、通知、读剪贴板、打开别的程序): 先问你, 按网站记下来 ----
+const ALWAYS = new Set(['fullscreen', 'clipboard-sanitized-write', 'pointerLock']);
+const permsOf = new WeakMap(); // session -> 它的权限记录 (无痕窗口的只在内存里)
+const PERM_W = 340;
+
+function tabOfWc(wc) {
+  for (const ctx of windows.values()) {
+    const tab = ctx.tabs.find((t) => t.view.webContents === wc);
+    if (tab) return { ctx, tab };
+  }
+  return null;
+}
+
+// 允许以后, 苹果电脑上摄像头、麦克风还要系统同意 (第一次会弹系统的框)
+async function grant(kinds, cb) {
+  if (mac && !SHOT) {
+    for (const k of kinds) {
+      const type = { camera: 'camera', microphone: 'microphone' }[k];
+      if (type && systemPreferences.getMediaAccessStatus(type) !== 'granted') {
+        const ok = await systemPreferences.askForMediaAccess(type).catch(() => false);
+        if (!ok) return cb(false);
+      }
+    }
+  }
+  cb(true);
+}
+
+function setupSession(ses, p) {
+  permsOf.set(ses, p);
+  adblock.attach(ses);
+  consent.attach(ses);
+  gpc.attach(ses);
+  dl.track(ses, downloadsChanged);
+  ses.setPermissionRequestHandler((wc, permission, cb, details) => {
+    if (ALWAYS.has(permission)) return cb(true);
+    const origin = originOf(details.requestingUrl || wc.getURL());
+    const where = tabOfWc(wc);
+    if (!origin || !where) return cb(false);
+    if (permission === 'openExternal') {
+      const url = details.externalURL || '';
+      const appName = url && app.getApplicationNameForProtocol(url);
+      if (!appName) return cb(false);
+      return ask(where, { origin, external: appName.replace(/\.app$/, ''), cb });
+    }
+    const kinds = kindsOf(permission, details);
+    if (!kinds) return cb(false);
+    const vals = kinds.map((k) => p.get(origin, k));
+    if (vals.includes('block')) return cb(false);
+    if (vals.every((v) => v === 'allow')) return grant(kinds, cb);
+    ask(where, { origin, kinds, cb, p });
+  });
+  ses.setPermissionCheckHandler((_wc, permission, requestingOrigin, details) => {
+    if (ALWAYS.has(permission)) return true;
+    const kinds = kindsOf(permission, details);
+    const origin = originOf(requestingOrigin || '');
+    return !!kinds && !!origin && kinds.every((k) => p.get(origin, k) === 'allow');
+  });
+}
+
+function ask({ ctx, tab }, req) {
+  (tab.permQ || (tab.permQ = [])).push(req);
+  if (tab === activeTab(ctx)) {
+    updatePerm(ctx);
+    updatePwSave(ctx);
+  }
+}
+
+function refusePending(tab) {
+  const q = tab.permQ || [];
+  tab.permQ = [];
+  for (const r of q) r.cb(false);
+}
+
+// 正在看的标签有没回答的询问: 在地址栏左边下面弹个小框
+function updatePerm(ctx) {
+  const tab = activeTab(ctx);
+  const pp = ctx.panels.perm;
+  const req = tab && !tab.full && tab.permQ?.[0];
+  if (!req) {
+    if (pp?.shown) hidePanel(pp);
+    return;
+  }
+  const p = pp || panelOf(ctx, 'perm');
+  const lines = req.external ? 1 : req.kinds.length;
+  const a = ctx.addr || { left: 150, bottom: 76 };
+  showPanel(ctx, p, { x: Math.round(a.left), y: Math.round(a.bottom) + 4, width: PERM_W, height: 106 + lines * 30 });
+  tellPanel(p, { host: new URL(req.origin).host, kinds: req.kinds || null, external: req.external || null, n: tab.permQ.length });
+}
+
+function answerPerm(ctx, allow) {
+  const tab = activeTab(ctx);
+  const req = tab?.permQ?.shift();
+  if (!req) return;
+  if (req.kinds) for (const k of req.kinds) req.p.set(req.origin, k, allow ? 'allow' : 'block');
+  if (allow) grant(req.kinds || [], req.cb);
+  else req.cb(false);
+  updatePerm(ctx);
+  updatePwSave(ctx);
+}
+
+// ---- 地址栏左边的「网站设置」: 这个网站拦不拦广告, 记过的权限能改 ----
+function siteInfo(ctx) {
+  const url = pageOf(ctx).getURL();
+  const origin = originOf(url);
+  if (!origin) return null;
+  return {
+    host: new URL(url).host,
+    ads: !adblock.isPaused(url),
+    perms: permsOf.get(ctx.ses).list(origin).map(({ kind, value }) => ({ kind, on: value === 'allow' })),
+  };
+}
+
+function openSite(ctx, rect) {
+  const p = panelOf(ctx, 'site');
+  if (p.shown || Date.now() - p.hiddenAt < 400) {
+    hidePanel(p);
+    return;
+  }
+  const info = siteInfo(ctx);
+  if (!info) return;
+  const a = ctx.addr || { left: 150, bottom: 76 };
+  const x = Math.round(Number(rect?.left) || a.left);
+  showPanel(ctx, p, { x, y: Math.round(Number(rect?.bottom) || a.bottom) + 6, width: PERM_W, height: 74 + (1 + info.perms.length) * 40 });
+  tellPanel(p, info, true);
+}
+
+ipcMain.on('ui', (e, action, arg) => {
+  const ctx = windows.get(e.sender.id);
+  if (!ctx) return;
+  if (action === 'addr' && arg) ctx.addr = { left: Number(arg.left) || 0, bottom: Number(arg.bottom) || 0 };
+  else if (action === 'site') openSite(ctx, arg);
+});
+
+function siteChange(ctx, action, arg) {
+  const wc = pageOf(ctx);
+  const url = wc.getURL();
+  const origin = originOf(url);
+  if (!origin) return;
+  if (action === 'ads') {
+    adblock.setPaused(url, !arg); // 关掉: 这个网站不拦; 重新加载才算数
+    wc.reload();
+  } else if (action === 'perm' && arg) {
+    permsOf.get(ctx.ses).set(origin, String(arg.kind), arg.on ? 'allow' : 'block');
+  }
+}
+
+// ---- 无痕窗口: 用只在内存里的 session, 不记历史记录、不记开着的标签; 全关了就清空 ----
+let privateSes = null;
+let privateGen = 0;
+function privateSession() {
+  if (!privateSes) {
+    privateSes = session.fromPartition('zhixin-private-' + ++privateGen); // 名字不带 persist: 就不写进硬盘
+    setupSession(privateSes, createPerms({ data: {} }));
+  }
+  return privateSes;
+}
+function privateClosed() {
+  if (!privateSes || [...windows.values()].some((c) => c.private)) return;
+  privateSes.clearStorageData().catch(() => {});
+  privateSes.clearCache().catch(() => {});
+  privateSes = null;
+}
+function openPrivate(url) {
+  const ctx = [...windows.values()].find((c) => c.private);
+  if (ctx && url) {
+    addTab(ctx, url);
+    ctx.win.focus();
+  } else if (ctx) {
+    ctx.win.focus();
+  } else {
+    createWindow({ priv: true, url });
+  }
+}
+
+// ---- 记住密码 ----
+// 提交登录表单时问存不存 (无痕窗口不问); 点进登录框时, 存过的列在框下面, 点了才填。
+const PW_W = 340;
+
+function updatePwSave(ctx) {
+  const tab = activeTab(ctx);
+  const sp = ctx.panels.pwsave;
+  const req = tab && !tab.full && !tab.permQ?.length && tab.pwSave;
+  if (!req) {
+    if (sp?.shown) hidePanel(sp);
+    return;
+  }
+  const p = sp || panelOf(ctx, 'pwsave');
+  const a = ctx.addr || { left: 150, bottom: 76 };
+  if (!p.shown) showPanel(ctx, p, { x: Math.round(a.left), y: Math.round(a.bottom) + 4, width: PW_W, height: 186 });
+  if (p.last?.key !== req.key) tellPanel(p, { key: req.key, update: req.update, username: req.username, password: req.password });
+}
+
+function hidePwList(ctx) {
+  const p = ctx.panels.pwlist;
+  if (p?.shown) hidePanel(p);
+  ctx.pwFor = null;
+}
+
+let pwKey = 0;
+ipcMain.on('pw', (e, action, arg) => {
+  const where = tabOfWc(e.sender);
+  if (!where || e.senderFrame !== e.sender.mainFrame) return;
+  const { ctx, tab } = where;
+  const origin = originOf(e.senderFrame.url);
+  if (!origin) return;
+  if (action === 'submit') {
+    const username = String(arg?.username || '').slice(0, 500);
+    const password = String(arg?.password || '').slice(0, 1000);
+    if (ctx.private || !password) return;
+    let status;
+    try {
+      status = pwds.status(origin, username, password);
+    } catch {
+      return; // 钥匙串打不开
+    }
+    if (status === 'same') return;
+    tab.pwSave = { key: ++pwKey, origin, username, password, update: status === 'update' };
+    if (tab === activeTab(ctx)) updatePwSave(ctx);
+  } else if (action === 'focus') {
+    clearTimeout(ctx.pwTimer);
+    if (tab !== activeTab(ctx) || tab.full || Date.now() < (ctx.pwQuiet || 0)) return;
+    const list = pwds.forOrigin(origin);
+    if (!list.length) return hidePwList(ctx);
+    const z = e.sender.getZoomFactor();
+    const b = tab.view.getBounds();
+    const w = ctx.win.getContentBounds().width;
+    const width = Math.round(Math.max(240, Math.min(360, (Number(arg?.width) || 0) * z)));
+    const x = Math.round(Math.max(8, Math.min(w - width - 8, b.x + (Number(arg?.left) || 0) * z)));
+    const y = Math.round(b.y + (Number(arg?.bottom) || 0) * z + 4);
+    const p = panelOf(ctx, 'pwlist');
+    ctx.pwFor = { tab, origin };
+    showPanel(ctx, p, { x, y, width, height: list.length * 44 + 14 });
+    tellPanel(p, { list: list.slice(0, 8) });
+  } else if (action === 'blur') {
+    clearTimeout(ctx.pwTimer);
+    ctx.pwTimer = setTimeout(() => {
+      if (ctx.pwFor?.tab === tab && !ctx.pwFor.picking) hidePwList(ctx);
+    }, 300);
+  } else if (action === 'typing') {
+    if (ctx.pwFor?.tab === tab) hidePwList(ctx);
+  }
+});
+
+function pickPw(ctx, id) {
+  const f = ctx.pwFor;
+  if (!f) return;
+  f.picking = true;
+  const wc = f.tab.view.webContents;
+  let login = null;
+  try {
+    login = pwds.get(Number(id));
+  } catch {
+    // 钥匙串打不开
+  }
+  hidePwList(ctx);
+  if (!login || wc.isDestroyed() || originOf(wc.getURL()) !== login.origin || login.origin !== f.origin) return;
+  pwds.used(Number(id));
+  ctx.pwQuiet = Date.now() + 800; // 填完光标回到框里, 别又把列表弹出来
+  wc.focus();
+  wc.send('pw-fill', { username: login.username, password: login.password });
+}
+
+function answerPw(ctx, save, arg) {
+  const tab = activeTab(ctx);
+  const req = tab?.pwSave;
+  if (!req) return;
+  tab.pwSave = null;
+  if (save) {
+    try {
+      pwds.save(req.origin, String(arg?.username ?? req.username).trim().slice(0, 500), String(arg?.password || req.password).slice(0, 1000));
+    } catch {
+      // 钥匙串打不开: 不存
+    }
+  }
+  updatePwSave(ctx);
+  pageOf(ctx).focus();
+}
+
+// 密码页里看、拷贝密码前先验一下是你 (有指纹的苹果电脑按指纹); 一分钟内不再问
+let unlockedUntil = 0;
+async function unlock() {
+  if (SHOT || Date.now() < unlockedUntil) return true;
+  if (mac && systemPreferences.canPromptTouchID()) {
+    try {
+      await systemPreferences.promptTouchID(T.authReason);
+    } catch {
+      return false;
+    }
+  }
+  unlockedUntil = Date.now() + 60 * 1000;
+  return true;
+}
+
+// ---- 一键删除 (像 DuckDuckGo 的火焰按钮): 先问; 关掉所有平常的标签和窗口, 只留一个新标签页;
+// 删掉历史记录、找回列表、下载列表, 网站存的东西 (Cookie、缓存……) 全清 = 退出所有网站的登录。
+// 书签、密码、网站权限留着; 无痕窗口不动 (它关了自己会清空)。
+async function fire(from) {
+  const ctx = from && !from.private ? from : [...windows.values()].find((c) => !c.private) || null;
+  const r = await dialog.showMessageBox(ctx?.win || from?.win, {
+    type: 'warning', message: T.fireAsk, detail: T.fireDetail, buttons: [T.fireBtn, T.cancel], defaultId: 0, cancelId: 1,
+  });
+  if (r.response !== 0) return false;
+  for (const c of [...windows.values()]) {
+    if (c.private || c === ctx) continue;
+    c.wiping = true;
+    c.win.close();
+  }
+  if (ctx && !ctx.win.isDestroyed()) {
+    const fresh = addTab(ctx, HOME_URL);
+    for (const t of [...ctx.tabs]) if (t !== fresh) dropTab(ctx, t);
+    delete fresh.pair;
+    selectTab(ctx, fresh.id);
+    for (const name of ['findbar', 'site', 'pwlist', 'pwsave', 'perm']) if (ctx.panels[name]?.shown) hidePanel(ctx.panels[name]);
+  }
+  closed.splice(0, closed.length);
+  hist.clear();
+  dl.clearDone();
+  const ses = session.defaultSession;
+  await Promise.all([ses.clearStorageData(), ses.clearCache(), ses.clearAuthCache(), ses.clearHostResolverCache()]).catch(() => {});
+  saveSessionNow();
+  return true;
+}
+
+ipcMain.on('downloads', (e, right) => {
+  const ctx = windows.get(e.sender.id);
+  if (ctx) toggleDownloads(ctx, Number(right));
+});
+
+const commands = {
+  back: (c) => pageOf(c).navigationHistory.goBack(),
+  fwd: (c) => pageOf(c).navigationHistory.goForward(),
+  reload: (c) => {
+    const wc = pageOf(c);
+    const url = wc.getURL();
+    const failed = isPage(url, 'error.html') && new URL(url).searchParams.get('url');
+    if (failed) wc.loadURL(failed).catch(() => {});
+    else wc.reload();
+  },
+  stop: (c) => pageOf(c).stop(),
+  home: (c) => {
+    pageOf(c).loadURL(HOME_URL).catch(() => {});
+    pageOf(c).focus();
+  },
+  focusBar: (c) => {
+    c.win.webContents.focus();
+    c.win.webContents.send('focus-bar');
+  },
+  newTab: (c) => addTab(c),
+  closeTab: (c) => closeTab(c, c.active),
+  nextTab: (c) => stepTab(c, 1),
+  prevTab: (c) => stepTab(c, -1),
+  toggleSplit: (c) => {
+    const tab = activeTab(c);
+    if (tab.pair) unsplit(c, tab);
+    else splitTab(c, tab);
+  },
+  print: (c) => pageOf(c).print(),
+  find: (c) => openFind(c),
+  findNext: (c) => findStep(c, true),
+  findPrev: (c) => findStep(c, false),
+  zoomIn: (c) => zoomTab(c, activeTab(c), 1),
+  zoomOut: (c) => zoomTab(c, activeTab(c), -1),
+  actualSize: (c) => zoomTab(c, activeTab(c), 0),
+  history: (c) => openPage(c, 'history.html'),
+  bookmarks: (c) => openPage(c, 'bookmarks.html'),
+  star: (c) => c.win.webContents.send('click-star'),
+  passwords: (c) => openPage(c, 'passwords.html'),
+};
+
+// restore: 找回关掉的窗口时的记录 { tabs, active, bounds }
+function createWindow({ restore = null, priv = false, url = null } = {}) {
+  const win = new BrowserWindow({
+    width: 1200,
+    height: 800,
+    ...(restore?.bounds || {}),
+    minWidth: 500,
+    minHeight: 300,
+    show: !SHOT,
+    title: T.name,
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1f1f22' : '#dedee3',
+    autoHideMenuBar: true,
+    ...(mac ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 14, y: 13 } } : {}),
+    webPreferences: { preload: path.join(__dirname, 'preload.js') },
+  });
+
+  const id = win.webContents.id;
+  const ctx = {
+    win, tabs: [], active: null, frames: null, pending: false, panels: {},
+    private: priv, ses: priv ? privateSession() : session.defaultSession,
+  };
+  windows.set(id, ctx);
+
+  win.on('resize', () => { layout(ctx); send(ctx); });
+  win.on('move', saveSessionSoon);
+  win.on('focus', () => {
+    if (!priv) lastNormal = ctx;
+    send(ctx);
+  });
+  reviveOnCrash(win.webContents);
+  win.webContents.on('did-finish-load', () => {
+    send(ctx);
+    win.webContents.send('downloads', dl.summary());
+  });
+  win.webContents.on('before-input-event', (e, input) => tabKeys(ctx, e, input));
+  win.on('enter-full-screen', () => win.webContents.send('fullscreen', true));
+  win.on('leave-full-screen', () => win.webContents.send('fullscreen', false));
+
+  // Windows 上鼠标侧面的后退、前进键
+  win.on('app-command', (_e, cmd) => {
+    if (cmd === 'browser-backward') commands.back(ctx);
+    if (cmd === 'browser-forward') commands.fwd(ctx);
+  });
+
+  // 工具栏自己不许跳走、不许开新窗口
+  win.webContents.on('will-navigate', (e) => e.preventDefault());
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+
+  // 窗口关掉前记下里面的标签, 能整个找回来
+  win.on('close', () => {
+    // Windows 上关了最后一个窗口程序就退出了: 先记下开着的标签, 下次打开接着用
+    if (!mac && !quitting && windows.size === 1 && !priv) {
+      saveSessionNow();
+      quitting = true;
+    }
+    if (priv || ctx.wiping) return; // 无痕窗口关了不能找回; 一键删除关的也不记
+    const snaps = ctx.tabs.map(snapshot);
+    const tabs = snaps.filter(Boolean);
+    if (!tabs.length) return;
+    const act = snaps[ctx.tabs.indexOf(activeTab(ctx))];
+    remember({ tabs, active: Math.max(0, tabs.indexOf(act)), bounds: win.getNormalBounds() });
+  });
+  win.on('closed', () => {
+    windows.delete(id);
+    if (lastNormal === ctx) lastNormal = null;
+    saveSessionSoon();
+    if (priv) setImmediate(privateClosed);
+    for (const t of ctx.tabs) if (!t.view.webContents.isDestroyed()) t.view.webContents.close();
+    for (const p of Object.values(ctx.panels)) {
+      panelOwner.delete(p.view.webContents.id);
+      if (!p.view.webContents.isDestroyed()) p.view.webContents.close();
+    }
+    ctx.tabs = [];
+  });
+
+  if (SHOT) win.webContents.on('console-message', (e) => { if (e.level !== 'info' && e.level !== 'debug') console.log('工具栏', e.level, e.message, e.lineNumber); });
+  win.loadFile(path.join(UI, 'toolbar.html'), priv ? { query: { private: '1' } } : {});
+  if (restore) {
+    if (restore.max) win.maximize();
+    restore.tabs.forEach((snap) => {
+      if (snap?.entries?.length) addTab(ctx, null, { restore: snap, background: true });
+      else addTab(ctx, HOME_URL, { background: true });
+    });
+    for (const [i, j, ratio] of restore.pairs || []) {
+      const a = ctx.tabs[i];
+      const b = ctx.tabs[j];
+      if (!a || !b || j !== i + 1 || a.pair || b.pair) continue;
+      a.pair = b.id;
+      b.pair = a.id;
+      a.ratio = b.ratio = ratio > 0 && ratio < 1 ? ratio : 0.5;
+    }
+    selectTab(ctx, ctx.tabs[Math.max(0, Math.min(restore.active | 0, ctx.tabs.length - 1))].id);
+  } else {
+    const first = addTab(ctx, url || HOME_URL);
+    // 首页的搜索框直接能打字
+    first.view.webContents.once('did-finish-load', () => first.view.webContents.focus());
+    win.once('focus', () => {
+      const wc = ctx.tabs.length && pageOf(ctx);
+      if (wc && isPage(wc.getURL(), 'home.html')) wc.focus();
+    });
+  }
+  return ctx;
+}
+
+ipcMain.on('nav', (e, action, text) => {
+  const ctx = windows.get(e.sender.id);
+  if (!ctx) return;
+  if (action === 'go') go(ctx, text);
+  else if (['back', 'fwd', 'reload', 'stop', 'home', 'actualSize'].includes(action)) commands[action](ctx);
+  else if (action === 'fire') fire(ctx);
+});
+
+ipcMain.on('tab', (e, action, arg) => {
+  const ctx = windows.get(e.sender.id);
+  if (!ctx) return;
+  if (action === 'new') addTab(ctx);
+  else if (action === 'select') selectTab(ctx, Number(arg));
+  else if (action === 'close') closeTab(ctx, Number(arg));
+  else if (action === 'menu') tabMenu(ctx, Number(arg));
+  else if (action === 'ratio') setRatio(ctx, Number(arg));
+  else if (action === 'order') {
+    const tabs = reorder(ctx.tabs, arg);
+    if (tabs) ctx.tabs = tabs;
+    layout(ctx);
+    send(ctx); // 不合规也发一次, 让工具栏排回原样
+  }
+});
+
+function focused() {
+  const w = BrowserWindow.getFocusedWindow();
+  return w && windows.get(w.webContents.id);
+}
+const run = (name) => () => {
+  const c = focused();
+  if (c) commands[name](c);
+  else if (name === 'closeTab') BrowserWindow.getFocusedWindow()?.close(); // 登录那种小窗口
+  else if (name === 'newTab') createWindow(); // 没有窗口时 (苹果电脑上) 开一个新窗口
+};
+
+function buildMenu() {
+  const name = T.name;
+  const m = T.menu;
+  return Menu.buildFromTemplate([
+    ...(mac ? [{
+      label: name,
+      submenu: [
+        { role: 'about', label: m.about + name },
+        { id: 'setDefault', label: T.setDefault, click: setDefault },
+        { type: 'separator' },
+        { label: T.passwords, click: run('passwords') },
+        { type: 'separator' },
+        { role: 'hide', label: m.hide + name },
+        { role: 'hideOthers', label: m.hideOthers },
+        { role: 'unhide', label: m.showAll },
+        { type: 'separator' },
+        { role: 'quit', label: m.quit + name },
+      ],
+    }] : []),
+    {
+      label: m.file,
+      submenu: [
+        { label: T.newTab, accelerator: 'CmdOrCtrl+T', click: run('newTab') },
+        { label: m.newWindow, accelerator: 'CmdOrCtrl+N', click: () => createWindow() },
+        { label: T.newPrivate, accelerator: 'CmdOrCtrl+Shift+N', click: () => createWindow({ priv: true }) },
+        { label: T.reopenTab, accelerator: 'CmdOrCtrl+Shift+T', click: reopenClosed },
+        { type: 'separator' },
+        { label: T.closeTab, accelerator: 'CmdOrCtrl+W', click: run('closeTab') },
+        { role: 'close', label: m.closeWindow, accelerator: 'CmdOrCtrl+Shift+W' },
+        { type: 'separator' },
+        { label: m.addressBar, accelerator: 'CmdOrCtrl+L', click: run('focusBar') },
+        { label: T.print, accelerator: 'CmdOrCtrl+P', click: run('print') },
+        ...(mac ? [] : [{ type: 'separator' }, { label: T.passwords, click: run('passwords') }, { type: 'separator' }, { role: 'quit', label: m.quit.trim() }]),
+      ],
+    },
+    {
+      label: m.edit,
+      submenu: [
+        { role: 'undo', label: m.undo },
+        { role: 'redo', label: m.redo },
+        { type: 'separator' },
+        { role: 'cut', label: m.cut },
+        { role: 'copy', label: m.copy },
+        { role: 'paste', label: m.paste },
+        { role: 'selectAll', label: m.selectAll },
+        { type: 'separator' },
+        { label: T.find, accelerator: 'CmdOrCtrl+F', click: run('find') },
+        { label: T.findNext, accelerator: 'CmdOrCtrl+G', click: run('findNext') },
+        { label: T.findPrev, accelerator: 'CmdOrCtrl+Shift+G', click: run('findPrev') },
+      ],
+    },
+    {
+      label: T.view,
+      submenu: [
+        { label: T.reload, accelerator: 'CmdOrCtrl+R', click: run('reload') },
+        { type: 'separator' },
+        { label: T.actualSize, accelerator: 'CmdOrCtrl+0', click: run('actualSize') },
+        { label: T.zoomIn, accelerator: 'CmdOrCtrl+Plus', click: run('zoomIn') },
+        { label: T.zoomOut, accelerator: 'CmdOrCtrl+-', click: run('zoomOut') },
+      ],
+    },
+    {
+      label: T.history,
+      submenu: [
+        { label: T.back, accelerator: 'CmdOrCtrl+[', click: run('back') },
+        { label: T.fwd, accelerator: 'CmdOrCtrl+]', click: run('fwd') },
+        { label: T.home, accelerator: 'CmdOrCtrl+Shift+H', click: run('home') },
+        { type: 'separator' },
+        { label: T.showHistory, accelerator: mac ? 'Cmd+Y' : 'Ctrl+H', click: run('history') },
+        { label: T.fire + '…', accelerator: 'CmdOrCtrl+Shift+Backspace', click: () => fire(focused()) },
+      ],
+    },
+    {
+      label: T.bookmarks,
+      submenu: [
+        { label: T.bookmarkPage, accelerator: 'CmdOrCtrl+D', click: run('star') },
+        { label: T.bookmarkManager, accelerator: mac ? 'Cmd+Alt+B' : 'Ctrl+Shift+O', click: run('bookmarks') },
+        { type: 'separator' },
+        {
+          id: 'bmbar', label: T.showBookmarksBar, type: 'checkbox', checked: marks.bar, accelerator: 'CmdOrCtrl+Shift+B',
+          click: (item) => { marks.bar = item.checked; bookmarksChanged(); },
+        },
+      ],
+    },
+    {
+      label: m.window,
+      role: 'window',
+      submenu: [
+        { role: 'minimize', label: m.minimize },
+        { role: 'togglefullscreen', label: m.fullScreen },
+        { type: 'separator' },
+        // 这两个快捷键在 tabKeys 里管, 菜单上只显示
+        { label: m.nextTab, accelerator: 'Ctrl+Tab', registerAccelerator: false, click: run('nextTab') },
+        { label: m.prevTab, accelerator: 'Ctrl+Shift+Tab', registerAccelerator: false, click: run('prevTab') },
+        { id: 'split', label: T.split, type: 'checkbox', click: run('toggleSplit') },
+        ...(mac ? [{ type: 'separator' }, { role: 'front', label: m.front }] : []),
+      ],
+    },
+  ]);
+}
+
+// ---- 别的程序里点的链接、双击的网页文件, 在知新里打开 (设成默认浏览器以后就都这样) ----
+let lastNormal = null; // 最后用过的平常窗口 (无痕窗口不放别处来的链接)
+let ready = false;
+const incoming = []; // 程序还没准备好时先记下来
+function openIncoming(url) {
+  if (!ready) {
+    incoming.push(url);
+    return;
+  }
+  const ctx = (lastNormal && windows.has(lastNormal.win.webContents.id) && lastNormal)
+    || [...windows.values()].reverse().find((c) => !c.private);
+  if (!ctx) {
+    createWindow({ url });
+    return;
+  }
+  addTab(ctx, url);
+  if (ctx.win.isMinimized()) ctx.win.restore();
+  ctx.win.show();
+  ctx.win.focus();
+}
+app.on('open-url', (e, url) => {
+  e.preventDefault();
+  if (isWeb(url)) openIncoming(url);
+});
+app.on('open-file', (e, file) => {
+  e.preventDefault();
+  openIncoming(pathToFileURL(file).href);
+});
+// Windows 上点链接是再开一个知新、网址写在后面; 只留一个, 把网址交给已经开着的那个 (苹果电脑上直接开程序两次也一样)
+const argUrls = (argv) => argv.slice(1).flatMap((a) => {
+  if (isWeb(a) && /^https?:\/\//i.test(a)) return [a];
+  if (/\.(html?|xhtml)$/i.test(a) && path.isAbsolute(a) && require('node:fs').existsSync(a)) return [pathToFileURL(a).href];
+  return [];
+});
+const second = !SHOT && !app.requestSingleInstanceLock();
+if (second) app.quit();
+else {
+  app.on('second-instance', (_e, argv) => {
+    const urls = argUrls(argv);
+    if (urls.length) urls.forEach(openIncoming);
+    else if (lastNormal && windows.has(lastNormal.win.webContents.id)) lastNormal.win.focus();
+    else createWindow();
+  });
+  if (!mac && !SHOT) argUrls(process.argv).forEach(openIncoming);
+}
+
+// 设成默认浏览器: 苹果电脑上系统会弹框问一次「要不要改」
+const isDefault = () => app.isDefaultProtocolClient('http') && app.isDefaultProtocolClient('https');
+function setDefault() {
+  app.setAsDefaultProtocolClient('http');
+  app.setAsDefaultProtocolClient('https');
+}
+
+app.whenReady().then(() => {
+  if (second) return;
+  T = strings(app.getLocale(), process.platform);
+  const ud = app.getPath('userData');
+  adblock.init(jsonFile(path.join(ud, 'adblock.json'), {}));
+  if (SHOT) {
+    adblock.useRules('/zhixin-test-ad.\n##.zhixin-test-banner'); // 测试不从网上拿名单, 用两条自己的规则
+    // 测试时不真的去搜 (连着搜几次就要验证是不是机器人)
+    if (!process.env.BROWSER_SHOT_SEARCH) adblock.setCancelAlso((u) => /^https?:\/\/([^/]*\.)?duckduckgo\.com\//i.test(u));
+  } else {
+    adblock.load(ud);
+  }
+  perms = createPerms(jsonFile(path.join(ud, 'permissions.json'), {}));
+  // 密码用系统的钥匙串加密 (Windows 上是系统给每个用户的加密); 测试时不碰钥匙串, 用个假的
+  const crypt = SHOT
+    ? { encrypt: (t) => Buffer.from('test:' + t), decrypt: (b) => b.toString().slice(5) }
+    : { encrypt: (t) => safeStorage.encryptString(t), decrypt: (b) => safeStorage.decryptString(b) };
+  pwds = createPasswords(jsonFile(path.join(ud, 'passwords.json'), {}), crypt);
+  setupSession(session.defaultSession, perms);
+  const histStore = jsonFile(path.join(ud, 'history.json'), {}, 3000);
+  const markStore = jsonFile(path.join(ud, 'bookmarks.json'), {});
+  sessionStore = jsonFile(path.join(ud, 'session.json'), {}, 0);
+  hist = createHistory(histStore);
+  marks = createBookmarks(markStore);
+  // 退出前: 记下开着的标签, 没写完的都写进去
+  app.on('before-quit', () => {
+    saveSessionNow();
+    quitting = true;
+  });
+  app.on('will-quit', () => {
+    histStore.flush();
+    markStore.flush();
+    sessionStore.flush();
+  });
+  if (SHOT) console.log('语言', app.getLocale(), T.name);
+
+  Menu.setApplicationMenu(buildMenu());
+  // 已经是默认浏览器了, 菜单里这一项变灰
+  const appMenu = mac && Menu.getApplicationMenu().items[0].submenu;
+  if (appMenu) appMenu.on('menu-will-show', () => { appMenu.getMenuItemById('setDefault').enabled = !isDefault(); });
+  const last = SHOT ? [] : restoreSession(sessionStore.data);
+  ready = true;
+  const early = incoming.splice(0); // 是点了链接才打开的知新: 没有上次的标签就直接开那个链接
+  const ctx = last[0] || createWindow(early.length ? { url: early.shift() } : {});
+  early.forEach(openIncoming);
+  if (SHOT) {
+    require('./dev-shot.js')(SHOT, ctx, {
+      go: (t) => go(ctx, t), commands, addTab, selectTab, closeTab, pageOf,
+      splitTab, unsplit, swapSides, reopenClosed, createWindow, windows, closed,
+      pageMenu, openFind, toggleDownloads, dl, activeTab,
+      hist: () => hist, marks: () => marks, sessionData, restoreSession, saveSessionNow, panels: (c) => c.panels, bookmarksChanged,
+      adblock, perms: () => perms, openPrivate, privateSes: () => privateSes, pwds: () => pwds, consent, fire,
+      isDefault,
+    });
+  }
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+});
+
+app.on('window-all-closed', () => {
+  if (!mac || SHOT) app.quit();
+});

@@ -1,0 +1,249 @@
+/* 浮在网页上面的小窗: 找字的框、下载列表 */
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --fg: #1f1f1f;
+  --muted: #70757a;
+  --line: #d6d6db;
+  --hover: rgba(0, 0, 0, 0.06);
+  --accent: #1a73e8;
+  --bad: #c5221f;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #2f2f33;
+    --fg: #e8e8ea;
+    --muted: #a5a5ab;
+    --line: #4a4a50;
+    --hover: rgba(255, 255, 255, 0.08);
+    --accent: #8ab4f8;
+    --bad: #f28b82;
+  }
+}
+html, body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--fg);
+  font: 13px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  user-select: none;
+}
+body {
+  box-sizing: border-box;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  display: grid;
+  place-items: center;
+  border-radius: 6px;
+  flex: none;
+}
+button:hover { background: var(--hover); }
+button:disabled { opacity: 0.35; background: none; }
+svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* 找字的框 */
+.find {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 8px 0 14px;
+}
+#q {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  font-size: 14px;
+  user-select: text;
+}
+#count {
+  flex: none;
+  min-width: 36px;
+  padding: 0 8px 0 4px;
+  color: var(--muted);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+body.none #count { color: var(--bad); }
+.find .sep { width: 1px; height: 22px; margin: 0 4px; background: var(--line); flex: none; }
+.find button { width: 28px; height: 28px; }
+.find button svg { width: 16px; height: 16px; }
+
+/* 下载列表 */
+#list { padding: 6px; }
+.item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 6px 8px 10px;
+  border-radius: 8px;
+}
+.item.done { cursor: pointer; }
+.item.done:hover { background: var(--hover); }
+.item .file { width: 22px; height: 22px; flex: none; color: var(--muted); }
+.item .text { flex: 1; min-width: 0; }
+.item .name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; }
+.item .status { margin-top: 2px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.item.bad .status { color: var(--bad); }
+.item.bad .name, .item.cancelled .name { color: var(--muted); }
+.item .bar { height: 3px; margin-top: 5px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.item .bar i { display: block; height: 100%; width: 0; background: var(--accent); }
+.item button { width: 28px; height: 28px; color: var(--muted); }
+.item button:hover { color: var(--fg); }
+.item button svg { width: 16px; height: 16px; }
+
+/* 书签的小框 */
+.bubble { padding: 16px 16px 14px; }
+.bubble h1 { margin: 0 0 12px; font-size: 14px; font-weight: 600; }
+.bubble input {
+  box-sizing: border-box;
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  outline: none;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  font-size: 13px;
+  user-select: text;
+}
+.bubble input:focus { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.bubble .btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.bubble .btns button {
+  height: 30px;
+  padding: 0 16px;
+  border-radius: 15px;
+  font: inherit;
+  font-size: 13px;
+}
+.bubble .plain { border: 1px solid var(--line); }
+.bubble .main { background: var(--accent); color: var(--bg); }
+.bubble .main:hover { background: var(--accent); filter: brightness(1.08); }
+
+/* 地址栏下面的提示 */
+#rows { padding: 6px 0; }
+.row {
+  height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 14px;
+  cursor: default;
+  white-space: nowrap;
+}
+.row:hover { background: var(--hover); }
+.row.sel { background: var(--hover); }
+.row .icon { flex: none; width: 16px; height: 16px; display: grid; place-items: center; color: var(--muted); }
+.row .icon img { width: 16px; height: 16px; }
+.row .icon svg { width: 16px; height: 16px; stroke-width: 1.8; }
+.row .main { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 14px; }
+.row .main b { font-weight: 600; }
+.row .sub { margin-left: 10px; color: var(--muted); font-size: 13px; }
+
+/* 网站要权限的小框 */
+.want {
+  height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+.want svg, .opt svg { width: 18px; height: 18px; flex: none; stroke-width: 1.7; color: var(--muted); }
+
+/* 网站设置的小框 */
+.opt {
+  height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+.opt span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bubble .switch {
+  appearance: none;
+  flex: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  box-shadow: none;
+  width: 34px;
+  height: 20px;
+  border-radius: 10px;
+  background: var(--line);
+  position: relative;
+  transition: background 0.15s;
+}
+.switch::after {
+  content: '';
+  position: absolute;
+  left: 2px;
+  top: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.15s;
+}
+
+.bubble .switch:checked { background: var(--accent); }
+.switch:checked::after { transform: translateX(14px); }
+.bubble .switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* 无痕窗口里的小窗一律深色 */
+:root.dark {
+  color-scheme: dark;
+  --bg: #2f2f33;
+  --fg: #e8e8ea;
+  --muted: #a5a5ab;
+  --line: #4a4a50;
+  --hover: rgba(255, 255, 255, 0.08);
+  --accent: #a78bfa;
+  --bad: #f28b82;
+}
+
+/* 保存密码的小框 */
+.field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+.field span { flex: none; width: 52px; color: var(--muted); font-size: 12px; }
+.bubble .field input { flex: 1; width: auto; min-width: 0; }
+
+/* 登录框下面列出的账号 */
+#accts { padding: 6px 0; }
+.acct {
+  height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 14px;
+  cursor: default;
+}
+.acct:hover { background: var(--hover); }
+.acct svg { width: 18px; height: 18px; flex: none; color: var(--muted); stroke-width: 1.7; }
+.acct > div { min-width: 0; }
+.who { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dots { font-size: 12px; color: var(--muted); letter-spacing: 1px; }

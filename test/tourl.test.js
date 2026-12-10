@@ -1,0 +1,31 @@
+// 跑法: node --test test/
+const test = require('node:test');
+const assert = require('node:assert');
+const toUrl = require('../src/ui/tourl.js');
+
+const S = 'https://duckduckgo.com/?q=';
+
+test('像网址的直接打开', () => {
+  assert.equal(toUrl('example.com'), 'https://example.com');
+  assert.equal(toUrl('  www.bbc.com/zhongwen  '), 'https://www.bbc.com/zhongwen');
+  assert.equal(toUrl('https://a.org/x?y=1'), 'https://a.org/x?y=1');
+  assert.equal(toUrl('http://a.org'), 'http://a.org');
+  assert.equal(toUrl('localhost:3000'), 'http://localhost:3000');
+  assert.equal(toUrl('192.168.1.1'), 'http://192.168.1.1');
+  assert.equal(toUrl('a.com?q=1'), 'https://a.com?q=1');
+});
+
+test('不像网址的拿去搜索', () => {
+  assert.equal(toUrl('国际象棋 规则'), S + encodeURIComponent('国际象棋 规则'));
+  assert.equal(toUrl('天气'), S + encodeURIComponent('天气'));
+  assert.equal(toUrl('3.14'), S + '3.14');
+  assert.equal(toUrl('what is example.com'), S + encodeURIComponent('what is example.com'));
+  assert.equal(toUrl('javascript:alert(1)'), S + encodeURIComponent('javascript:alert(1)'));
+  assert.equal(toUrl('file:///etc/passwd'), S + encodeURIComponent('file:///etc/passwd'));
+});
+
+test('空的什么也不做', () => {
+  assert.equal(toUrl(''), null);
+  assert.equal(toUrl('   '), null);
+  assert.equal(toUrl(undefined), null);
+});
