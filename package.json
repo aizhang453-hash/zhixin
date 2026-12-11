@@ -30,7 +30,7 @@
       "node_modules/@duckduckgo/autoconsent/rules/compact-rules.json"
     ],
     "directories": {
-      "output": "dist"
+      "output": "dist.noindex"
     },
     "mac": {
       "target": "dir",

@@ -9,9 +9,9 @@
 - 运行: `npm start`
 - 单元测试: `npm test`
 - 全部自动检查 (苹果电脑, 会弹窗口、截图): `BROWSER_SHOT=<放截图的文件夹> npx electron .`
-- 打包苹果版: `npm run mac` (在 `dist/mac-arm64/Zhixin.app`)
+- 打包苹果版: `npm run mac` (在 `dist.noindex/mac-arm64/Zhixin.app`)
 - 打包 Windows 版: `npm run win`
-- 发布苹果版 (自动更新用的 zip): `scripts/release-mac.sh`, 把 `dist/Zhixin-版本-mac-arm64.zip` 传到 GitHub 发布页
+- 发布苹果版 (自动更新用的 zip): `scripts/release-mac.sh`, 把 `dist.noindex/Zhixin-版本-mac-arm64.zip` 传到 GitHub 发布页
 
 ## 用到的别人的东西
 

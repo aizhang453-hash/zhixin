@@ -1,5 +1,7 @@
 node_modules/
 dist/
+# 打包出来的放这里 (名字带 .noindex, 苹果的系统搜索不收, 不然搜「知新」会出来两个)
+dist.noindex/
 .claude/
 # 由 scripts/consent.js 从 @duckduckgo/autoconsent 拼出来 (npm start、npm run mac 前会自动生成)
 src/consent-preload.js
