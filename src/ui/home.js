@@ -1,25 +1,43 @@
-// 首页的搜索框: 跟地址栏一样, 像网址就打开, 不像就搜索。
+// 新标签页: 小乌龟、搜索框 (搜索 / 问 Duck.ai)、常用网站、最近拦了多少广告和跟踪器。
+// 搜索框跟地址栏一样, 像网址就打开, 不像就搜索; 切到 Duck.ai 就把打的字填进 Duck.ai 的输入框 (要自己点发送)。
 const T = strings(navigator.language);
 document.documentElement.lang = navigator.language;
 document.title = T.newTab;
+const Z = window.zhixin;
+const $ = (id) => document.getElementById(id);
 
-const q = document.getElementById('q');
+const q = $('q');
+let mode = 'search';
+const AI = 'https://duck.ai/chat';
+$('mode-search').textContent = T.modeSearch;
+const setMode = (m) => {
+  mode = m;
+  for (const b of document.querySelectorAll('#mode button')) b.classList.toggle('on', b.dataset.mode === m);
+  q.placeholder = m === 'ai' ? T.askAi : T.search;
+  if (m === 'ai') hideSuggest();
+  q.focus();
+};
+for (const b of document.querySelectorAll('#mode button')) b.addEventListener('click', () => setMode(b.dataset.mode));
 q.placeholder = T.search;
-document.getElementById('f').addEventListener('submit', (e) => {
+$('f').addEventListener('submit', (e) => {
   e.preventDefault();
+  if (mode === 'ai') {
+    const text = q.value.trim();
+    location.href = text ? `${AI}?q=${encodeURIComponent(text)}` : AI;
+    return;
+  }
   const url = toUrl(q.value);
   if (url) location.href = url;
 });
 
 // 打字时下面列出 DuckDuckGo 的搜索建议 (跟地址栏一样, 不列打开过的网页和书签); 上下键选, 回车打开。
 // 提示那一栏是主程序画的 (跟地址栏同一个), 这里只告诉它打了什么、框在哪。
-const Z = window.zhixin;
 let fills = []; // 每一行选中时框里换成的字, 第一行是自己打的
 let sel = 0;
-const hideSuggest = () => {
+function hideSuggest() {
   fills = [];
-  Z.ask('suggestHide');
-};
+  Z?.ask('suggestHide');
+}
 if (Z) {
   Z.on((d) => {
     if (d && Array.isArray(d.suggest)) {
@@ -28,6 +46,7 @@ if (Z) {
     }
   });
   q.addEventListener('input', () => {
+    if (mode === 'ai') return; // 问 Duck.ai 时不列搜索建议
     const r = q.getBoundingClientRect();
     Z.ask('suggest', { text: q.value, box: { left: r.left, bottom: r.bottom, width: r.width } });
   });
@@ -83,3 +102,166 @@ window.showTabs = (tabs) => {
     pickList.append(b);
   }
 };
+
+// ---- 常用网站 ----
+const favsEl = $('favs');
+let favs = [];
+let max = 24;
+const PLUS = '<svg class="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>';
+const COLORS = ['#1a73e8', '#188038', '#c5221f', '#e37400', '#9334e6', '#007b83', '#b06000', '#3b5998'];
+const hostOf = (url) => {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch {
+    return '';
+  }
+};
+const letterTile = (f) => {
+  const span = document.createElement('span');
+  span.className = 'letter';
+  const h = hostOf(f.url);
+  span.textContent = (f.title || h || '?').trim().charAt(0).toUpperCase();
+  let n = 0;
+  for (const c of h) n = (n * 31 + c.charCodeAt(0)) >>> 0;
+  span.style.background = COLORS[n % COLORS.length];
+  return span;
+};
+
+let dragId = null;
+function drawFavs() {
+  favsEl.textContent = '';
+  favs.forEach((f, i) => {
+    const a = document.createElement('a');
+    a.className = 'fav';
+    a.href = f.url;
+    a.title = f.title;
+    a.dataset.id = f.id;
+    const tile = document.createElement('span');
+    tile.className = 'tile';
+    if (f.icon) {
+      const img = new Image();
+      img.alt = '';
+      img.onerror = () => img.replaceWith(letterTile(f));
+      img.src = f.icon;
+      tile.append(img);
+    } else {
+      tile.append(letterTile(f));
+    }
+    const label = document.createElement('span');
+    label.className = 'label';
+    label.textContent = f.title;
+    a.append(tile, label);
+    a.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      Z?.ask('favMenu', f.id);
+    });
+    // 拖着换位置
+    a.addEventListener('dragstart', (e) => {
+      dragId = f.id;
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/uri-list', f.url);
+      requestAnimationFrame(() => a.classList.add('dragging'));
+    });
+    a.addEventListener('dragend', () => {
+      dragId = null;
+      a.classList.remove('dragging');
+    });
+    a.addEventListener('dragover', (e) => {
+      if (dragId == null || dragId === f.id) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+    });
+    a.addEventListener('drop', (e) => {
+      if (dragId == null || dragId === f.id) return;
+      e.preventDefault();
+      const from = favs.findIndex((x) => x.id === dragId);
+      const r = a.getBoundingClientRect();
+      let to = i + (e.clientX > r.left + r.width / 2 ? 1 : 0);
+      if (from < to) to -= 1;
+      const id = dragId;
+      const [moved] = favs.splice(from, 1); // 先在这里挪好, 不等主程序
+      favs.splice(to, 0, moved);
+      drawFavs();
+      Z?.ask('favMove', { id, to });
+    });
+    favsEl.append(a);
+  });
+  if (favs.length < max) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'fav add';
+    b.innerHTML = `<span class="tile">${PLUS}</span>`;
+    const label = document.createElement('span');
+    label.className = 'label';
+    label.textContent = T.addSite;
+    b.append(label);
+    b.addEventListener('click', () => openDlg(null));
+    favsEl.append(b);
+  }
+}
+
+// 添加、修改网站的小框
+const dlg = $('dlg');
+const dName = $('dlg-name');
+const dUrl = $('dlg-url');
+const dOk = $('dlg-ok');
+let editing = null;
+dName.placeholder = T.siteName;
+dUrl.placeholder = T.siteUrl;
+$('dlg-cancel').textContent = T.cancel;
+dOk.textContent = T.done;
+const okState = () => {
+  dOk.disabled = !dUrl.value.trim();
+  dUrl.classList.remove('bad');
+};
+dUrl.addEventListener('input', okState);
+function openDlg(id) {
+  const f = favs.find((x) => x.id === id);
+  editing = f ? f.id : null;
+  $('dlg-title').textContent = f ? T.editSiteTitle : T.addSiteTitle;
+  dName.value = f ? f.title : '';
+  dUrl.value = f ? f.url : '';
+  okState();
+  hideSuggest();
+  dlg.showModal();
+  dName.focus();
+}
+$('dlg-cancel').addEventListener('click', () => dlg.close());
+dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); }); // 点小框外面就关
+$('dlg-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const data = { id: editing, title: dName.value, url: dUrl.value };
+  const ok = await Z?.ask(editing == null ? 'favAdd' : 'favEdit', data).catch(() => false);
+  if (ok) dlg.close();
+  else {
+    dUrl.classList.add('bad');
+    dUrl.focus();
+  }
+});
+
+// 最近 7 天拦了多少 (无痕窗口不显示)
+const blockedEl = $('blocked');
+function showBlocked(n) {
+  blockedEl.hidden = !(n > 0);
+  if (n > 0) blockedEl.textContent = n === 1 ? T.blockedWeek1 : T.blockedWeek.replace('%s', n.toLocaleString(navigator.language));
+}
+
+if (Z) {
+  Z.on((d) => {
+    if (d && Array.isArray(d.favs)) {
+      favs = d.favs;
+      if (dragId == null) drawFavs();
+    }
+    if (d && d.editFav != null) openDlg(Number(d.editFav));
+  });
+  Z.ask('home').then((info) => {
+    if (!info) return;
+    favs = info.favs || [];
+    max = info.max || max;
+    drawFavs();
+    showBlocked(info.blocked);
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) Z.ask('blocked').then(showBlocked);
+  });
+}

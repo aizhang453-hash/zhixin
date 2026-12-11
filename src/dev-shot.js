@@ -82,6 +82,140 @@ module.exports = async function shoot(dir, ctx, f) {
   win.on('close', () => console.log('窗口被关了'));
   app.on('before-quit', () => console.log('程序要退出'));
 
+  // BROWSER_SHOT_URL=网址: 用真的拦截名单打开一个真的网页, 每 5 秒看一次视频在不在放、拦了哪些请求 (查 YouTube 黑屏用), 别的检查都不跑
+  if (process.env.BROWSER_SHOT_URL) {
+    try {
+      const ses = f.pageOf(ctx).session;
+      for (let i = 0; i < 60 && !f.adblockReady(); i++) await wait(500);
+      console.log('拦截名单好了吗:', f.adblockReady());
+      ses.webRequest.onErrorOccurred({ urls: ['<all_urls>'] }, (d) => {
+        if (/BLOCKED_BY_CLIENT/.test(d.error)) console.log('拦下:', d.resourceType, d.url.slice(0, 140));
+      });
+      f.pageOf(ctx).on('console-message', (e) => {
+        if (e.level === 'error' || e.level === 'warning') console.log('网页报错:', String(e.message).slice(0, 300), (e.sourceId || '').slice(0, 80), e.lineNumber);
+      });
+      win.showInactive();
+      const pv = /^player:(.+)$/.exec(process.env.BROWSER_SHOT_URL); // player:视频编号 = 用乌龟播放器开
+      if (pv) f.pageOf(ctx).loadURL(require('node:url').pathToFileURL(path.join(__dirname, 'ui', 'player.html')).href + '?v=' + pv[1]);
+      else f.go(process.env.BROWSER_SHOT_URL);
+      await settle();
+      const look = `(() => { const v = document.querySelector('video'); if (!v) return 'no video';
+        const q = v.getVideoPlaybackQuality();
+        return JSON.stringify({ t: +v.currentTime.toFixed(1), dur: +(v.duration || 0).toFixed(0), rs: v.readyState, paused: v.paused, w: v.videoWidth, err: v.error && (v.error.code + ' ' + v.error.message),
+          frames: q.totalVideoFrames, dropped: q.droppedVideoFrames, ad: !!document.querySelector('.ad-showing'), src: (v.currentSrc || '').slice(0, 30),
+          player: (document.querySelector('#movie_player')?.className || '').slice(0, 200), err2: (document.querySelector('.ytp-error')?.innerText || '').slice(0, 200),
+          enforce: !!document.querySelector('ytd-enforcement-message-view-model'), adp: typeof window.ytInitialPlayerResponse?.adPlacements }); })()`;
+      for (let i = 0; i < Number(process.env.BROWSER_SHOT_URL_N || 6); i++) {
+        await wait(5000);
+        let res = 'no video';
+        for (const fr of f.pageOf(ctx).mainFrame.framesInSubtree) {
+          const r = await fr.executeJavaScript(look).catch((e) => '出错 ' + e.message);
+          if (r !== 'no video') { res = (fr === f.pageOf(ctx).mainFrame ? '' : '[小框] ') + r; break; }
+        }
+        console.log(`第 ${(i + 1) * 5} 秒:`, res);
+        if (i % 2 === 1) await cap(`real-${i}.png`);
+      }
+    } catch (e) {
+      console.error('测试出错', e);
+    }
+    app.quit();
+    return;
+  }
+  // BROWSER_SHOT_TURTLE=视频编号: 用真的 YouTube 试乌龟播放器 (静音): 每次问那一层、打开播放器、「i」、在 YouTube 上看、设置页、总是、从不
+  if (process.env.BROWSER_SHOT_TURTLE) {
+    const id = process.env.BROWSER_SHOT_TURTLE;
+    const wc = () => f.pageOf(ctx);
+    const js = (code) => wc().executeJavaScript(code).catch((e) => '出错 ' + e.message);
+    const yt = `(() => { const v = document.querySelector('#movie_player video'); return JSON.stringify({ ask: !!document.querySelector('.zhixin-turtle-ask'), icon: !!document.querySelector('.zhixin-turtle-icon'),
+      thumb: document.querySelector('.zhixin-turtle-thumb')?.style.display || null, paused: v ? v.paused : null, t: v ? +v.currentTime.toFixed(1) : null, op: v ? getComputedStyle(v).opacity : null }); })()`;
+    const inFrame = async () => {
+      for (const fr of wc().mainFrame.framesInSubtree) {
+        if (fr === wc().mainFrame) continue;
+        const r = await fr.executeJavaScript(`(() => { const v = document.querySelector('video'); return v ? JSON.stringify({ t: +v.currentTime.toFixed(1), paused: v.paused, w: v.videoWidth, err: (document.querySelector('.ytp-error')?.innerText || '').slice(0, 120) }) : null; })()`).catch(() => null);
+        if (r) return r;
+      }
+      return '没有视频';
+    };
+    const where = () => { const u = wc().getURL(); return u.startsWith('file:') ? u.slice(u.lastIndexOf('/') + 1) : u; };
+    try {
+      for (let i = 0; i < 60 && !f.adblockReady(); i++) await wait(500);
+      wc().on('console-message', (e) => {
+        if (e.level === 'error') console.log('网页报错:', String(e.message).slice(0, 200));
+      });
+      win.showInactive();
+      console.log('一开始选的:', JSON.stringify(f.turtle().values()));
+      f.go(`https://www.youtube.com/watch?v=${id}`);
+      await settle();
+      await wait(5000);
+      console.log('1 每次问, 打开视频:', await js(yt));
+      await cap('t1-ask.png');
+
+      await js(`document.querySelectorAll('.zhixin-turtle-ask button')[1].click(); 0`);
+      await settle();
+      await wait(6000);
+      console.log('2 点了「打开」:', where(), '标题:', wc().getTitle(), '地址栏:', f.stateOf(ctx).url, '图标:', (f.activeTab(ctx).icon || '').slice(0, 30));
+      console.log('  视频:', await inFrame(), '选的:', JSON.stringify(f.turtle().values()));
+      await cap('t2-player.png');
+      await js(`document.getElementById('info').click(); 0`);
+      await wait(400);
+      await cap('t3-info.png');
+      await js(`document.body.click(); 0`);
+
+      await js(`document.getElementById('yt').click(); 0`);
+      await settle();
+      for (let i = 1; i <= 4; i++) {
+        await wait(5000);
+        console.log(`3 在 YouTube 上看 (${i * 5} 秒):`, where(), await js(yt));
+      }
+      await cap('t4-youtube.png');
+
+      f.commands.settings(ctx);
+      await settle();
+      await cap('t5-settings.png');
+      console.log('4 设置页:', where(), await js(`JSON.stringify({ on: document.querySelector('.seg .on')?.dataset.v, bar: bar.checked, def: !document.getElementById('row-default').hidden })`));
+      await js(`document.querySelector('.seg [data-v=always]').click(); 0`);
+      await wait(500);
+      console.log('  点了「总是」:', JSON.stringify(f.turtle().values()), await js(`document.querySelector('.seg .on')?.dataset.v`));
+
+      f.go('https://www.youtube.com/results?search_query=sea+turtle');
+      await settle();
+      await wait(4000);
+      const link = `[...document.querySelectorAll('a[href^="/watch"]')].find((a) => a.querySelector('img') && a.getBoundingClientRect().width > 120)`;
+      console.log('5 总是, 点搜索结果里的视频:', await js(`(() => { const a = ${link}; if (!a) return '没找到视频'; a.click(); return a.getAttribute('href'); })()`));
+      await settle();
+      await wait(4000);
+      console.log('  点完在:', where(), await inFrame());
+
+      f.turtle().set({ mode: 'ask', interacted: false });
+      f.go('https://www.youtube.com/results?search_query=sea+turtle');
+      await settle();
+      await wait(4000);
+      await js(`(() => { const a = ${link}; a && a.querySelector('img').dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); })(); 0`);
+      await wait(300);
+      console.log('6 每次问, 鼠标移到小图上:', await js(yt));
+      await cap('t6-thumb.png');
+
+      f.go(`https://www.youtube.com/watch?v=${id}`);
+      await settle();
+      await wait(4000);
+      await js(`(() => { const b = document.querySelectorAll('.zhixin-turtle-ask button'); document.querySelector('.zhixin-turtle-ask input').click(); b[0].click(); })(); 0`);
+      await wait(8000);
+      console.log('7 不用了 + 记住 (8 秒后):', JSON.stringify(f.turtle().values()), await js(yt));
+      await cap('t7-no.png');
+
+      f.turtle().set({ mode: 'never' });
+      f.go('https://www.youtube.com/results?search_query=sea+turtle');
+      await settle();
+      f.go(`https://www.youtube.com/watch?v=${id}`);
+      await settle();
+      await wait(4000);
+      console.log('8 从不:', where(), await js(yt));
+    } catch (e) {
+      console.error('测试出错', e);
+    }
+    app.quit();
+    return;
+  }
   // BROWSER_SHOT_DDGMAIL=1: 只打开真的 DuckDuckGo 邮箱网页看它认不认知新 (不登录), 别的检查都不跑
   if (process.env.BROWSER_SHOT_DDGMAIL) {
     try {
@@ -730,6 +864,10 @@ module.exports = async function shoot(dir, ctx, f) {
         res.writeHead(200, { 'Content-Type': 'text/javascript' });
         return res.end(js);
       }
+      if (u === '/i.png') { // 一个像素的红点, 网站图标用 (要在写网页的头之前)
+        res.writeHead(200, { 'Content-Type': 'image/png' });
+        return res.end(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64'));
+      }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       if (u === '/cookie') {
         return res.end(`<!doctype html><title>Cookie 测试</title><h1>正文</h1>
@@ -767,6 +905,9 @@ module.exports = async function shoot(dir, ctx, f) {
         return res.end(`<!doctype html><title>登录测试</title><form action="/welcome" method="post">
           <input name="u" autocomplete="username"> <input name="p" type="password"> <button>登录</button></form>`);
       }
+      if (u === '/iconpage') {
+        return res.end('<!doctype html><title>图标</title><link rel="icon" href="/i.png"><h1>图标</h1>');
+      }
       if (u === '/ad') {
         return res.end(`<!doctype html><title>广告测试</title><h1>正文</h1><div class="zhixin-test-banner">广告</div>
           <script src="/zhixin-test-ad.js"></script><script src="/fine.js"></script>`);
@@ -780,9 +921,11 @@ module.exports = async function shoot(dir, ctx, f) {
     const adState = (t) => pjs(`({ ad: !!window.adLoaded, fine: !!window.fineLoaded,
       banner: getComputedStyle(document.querySelector('.zhixin-test-banner')).display })`, t);
     check('拦截名单准备好了', f.adblock.ready());
+    const blocked0 = f.stats().week();
     f.go(`${base}/ad`);
     await settle();
     let adSt = await adState();
+    check('平常窗口拦下的算进最近 7 天', f.stats().week() > blocked0, `${blocked0} -> ${f.stats().week()}`);
     check('广告脚本被拦了, 正常的脚本照样拿', !adSt.ad && adSt.fine, JSON.stringify(adSt));
     check('广告的位置藏起来了', adSt.banner === 'none', adSt.banner);
 
@@ -917,10 +1060,12 @@ module.exports = async function shoot(dir, ctx, f) {
     await pjs(`document.cookie = 'plain=1; path=/'`);
     const visitsP = f.hist().all().length;
     const closedP = f.closed.length;
+    const blockedP = f.stats().week();
     f.openPrivate(`${base}/ad`);
     await wait(300);
     const privCtx = [...f.windows.values()].find((c) => c.private);
     await settle(privCtx);
+    check('无痕窗口拦下的不算数', f.stats().week() === blockedP, `${blockedP} -> ${f.stats().week()}`);
     const privTab = privCtx?.tabs[0];
     check('开了无痕窗口, 用另外的 session', !!privCtx && privCtx.ses !== ctx.ses && privCtx.ses === f.privateSes());
     check('无痕窗口样子不一样 (深色、右上角有图标)', await privCtx.win.webContents.executeJavaScript(
@@ -966,6 +1111,293 @@ module.exports = async function shoot(dir, ctx, f) {
     check('再开无痕窗口: 上次的 cookie 没了', (await pjs('document.cookie', privCtx2.tabs[0])) === '');
     privCtx2.win.close();
     await wait(800);
+
+    // ---- 新标签页: 小乌龟、搜索 / Duck.ai、常用网站、最近拦了多少 ----
+    {
+      const FV = f.favs();
+      const nt = f.addTab(ctx);
+      f.selectTab(ctx, nt.id);
+      await settle();
+      const nwc = nt.view.webContents;
+      const njs = (js) => nwc.executeJavaScript(js, true);
+      const tiles = (wc = nwc) => wc.executeJavaScript(`[...document.querySelectorAll('a.fav')].map((a) => a.querySelector('.label').textContent)`, true);
+      // 点了要打开的网址 (拦下来不真的打开)
+      const navOf = async (wc, doIt) => {
+        let to = '';
+        const stop = (e, url) => { to = url || e.url; e.preventDefault(); };
+        wc.once('will-navigate', stop);
+        await doIt();
+        await wait(500);
+        wc.removeListener('will-navigate', stop);
+        return to;
+      };
+      check('新标签页: 小乌龟、搜索和 Duck.ai、添加按钮', await njs(`!!document.querySelector('#mascot svg') && document.querySelectorAll('#mode button').length === 2
+        && document.querySelector('#mode .on').dataset.mode === 'search' && !!document.querySelector('.fav.add') && document.querySelectorAll('a.fav').length === 0`));
+      const week = f.stats().week();
+      const shownBlocked = await njs(`blockedEl.hidden ? '' : blockedEl.textContent`);
+      check('下面一行写最近 7 天拦了几个', week > 0 && shownBlocked.includes(String(week)) && shownBlocked !== '', `${week} ${shownBlocked}`);
+      await cap('h1-newtab.png');
+
+      // 添加: 网址不像网址不收
+      await njs(`document.querySelector('.fav.add').click(); 0`);
+      await wait(300);
+      check('点添加弹出小框', (await njs(`dlg.open && document.getElementById('dlg-title').textContent`)) === T.addSiteTitle
+        && (await njs(`document.getElementById('dlg-ok').disabled`)) === true);
+      const fill = (name, url) => njs(`dName.value = ${JSON.stringify(name)}; dUrl.value = ${JSON.stringify(url)};
+        dUrl.dispatchEvent(new Event('input')); dOk.click(); 0`);
+      await fill('', 'hello world');
+      await wait(400);
+      check('网址不像网址: 不收, 小框还开着、框变红', (await njs(`dlg.open && dUrl.classList.contains('bad')`)) && FV.list().length === 0);
+      await cap('h2-add.png');
+      await fill('', 'javascript:alert(1)');
+      await wait(400);
+      check('javascript: 也不收', (await njs('dlg.open')) && FV.list().length === 0);
+      await fill('', `127.0.0.1:${site.address().port}/ad`);
+      await wait(500);
+      const f1 = FV.list()[0];
+      check('加上了: 没写名字用网站的名字, 网址补上 http', !(await njs('dlg.open')) && FV.list().length === 1
+        && f1.title === '127.0.0.1' && f1.url === `${base}/ad`, JSON.stringify(FV.list()));
+      check('新标签页上多了一个方块', JSON.stringify(await tiles()) === '["127.0.0.1"]');
+
+      // 另一个新标签页也跟着变
+      const nt2 = f.addTab(ctx);
+      await settle();
+      const nwc2 = nt2.view.webContents;
+      await njs(`document.querySelector('.fav.add').click(); 0`);
+      await wait(300);
+      await fill('例子', 'example.com');
+      await wait(500);
+      check('加第二个, 名字照写', FV.list().length === 2 && FV.list()[1].title === '例子' && FV.list()[1].url === 'https://example.com');
+      check('开着的另一个新标签页也马上有了', JSON.stringify(await tiles(nwc2)) === '["127.0.0.1","例子"]', JSON.stringify(await tiles(nwc2)));
+      f.closeTab(ctx, nt2.id);
+      await settle();
+
+      // 修改 (右键菜单里点「修改」时主程序这样告诉网页)
+      nwc.send('page', { editFav: f1.id });
+      await wait(400);
+      check('修改: 小框里是原来的名字和网址', (await njs(`dlg.open && document.getElementById('dlg-title').textContent === ${JSON.stringify(T.editSiteTitle)}
+        && dName.value === '127.0.0.1' && dUrl.value === ${JSON.stringify(`${base}/ad`)}`)) === true);
+      await fill('本机', `${base}/iconpage`);
+      await wait(500);
+      check('改了名字和网址', FV.list()[0].title === '本机' && FV.list()[0].url === `${base}/iconpage`
+        && JSON.stringify(await tiles()) === '["本机","例子"]');
+
+      // 拖着换位置: 第一个拖到第二个的右半边
+      await njs(`(() => {
+        const [a, b] = document.querySelectorAll('a.fav');
+        const dt = new DataTransfer();
+        const r = b.getBoundingClientRect();
+        const at = { dataTransfer: dt, bubbles: true, cancelable: true, clientX: r.right - 3, clientY: r.top + 10 };
+        a.dispatchEvent(new DragEvent('dragstart', { dataTransfer: dt, bubbles: true }));
+        b.dispatchEvent(new DragEvent('dragover', at));
+        b.dispatchEvent(new DragEvent('drop', at));
+        a.dispatchEvent(new DragEvent('dragend', { dataTransfer: dt, bubbles: true }));
+      })(); 0`);
+      await wait(500);
+      check('拖着换了位置', JSON.stringify(FV.list().map((x) => x.title)) === '["例子","本机"]' && JSON.stringify(await tiles()) === '["例子","本机"]');
+
+      // 打开过这个网站就有图标
+      const it = f.addTab(ctx, `${base}/iconpage`);
+      await settle();
+      f.closeTab(ctx, it.id);
+      await settle();
+      f.selectTab(ctx, nt.id);
+      await settle();
+      const icon = FV.list().find((x) => x.title === '本机')?.icon || '';
+      check('打开过这个网站, 方块有了图标', icon.startsWith(base) && (await njs(`!!document.querySelectorAll('a.fav')[1].querySelector('img')`)), icon);
+
+      // 点方块: 在这个标签里打开
+      const toFav = await navOf(nwc, () => njs(`document.querySelectorAll('a.fav')[0].click(); 0`));
+      check('点方块打开那个网站', toFav === 'https://example.com/', toFav);
+
+      // 删了 (右键菜单「删除」)
+      FV.remove(FV.list()[0].id);
+      f.favsChanged();
+      await wait(400);
+      check('删了一个, 方块也没了', JSON.stringify(await tiles()) === '["本机"]');
+
+      // 问 Duck.ai: 不列搜索建议, 回车把字填进 Duck.ai
+      await njs(`document.querySelector('#mode [data-mode=ai]').click(); 0`);
+      await wait(200);
+      check('切到 Duck.ai: 按钮亮了、框里提示换了', (await njs(`document.querySelector('#mode .on').dataset.mode === 'ai' && q.placeholder === ${JSON.stringify(T.askAi)}`)) === true);
+      await njs(`q.focus(); q.value = 'exa'; q.dispatchEvent(new Event('input')); 0`);
+      await wait(900);
+      check('问 Duck.ai 时不列搜索建议', !f.panels(ctx).suggest?.shown);
+      await cap('h3-duckai.png');
+      await njs(`q.value = 'hi 你好'; 0`);
+      const toAi = await navOf(nwc, () => njs(`document.getElementById('f').requestSubmit(); 0`));
+      check('回车: 打开 Duck.ai, 字带过去', toAi === 'https://duck.ai/chat?q=hi%20%E4%BD%A0%E5%A5%BD', toAi);
+      await njs(`document.querySelector('#mode [data-mode=search]').click(); q.value = 'exa'; 0`);
+      const toSearch = await navOf(nwc, () => njs(`document.getElementById('f').requestSubmit(); 0`));
+      check('切回搜索: 照常用 DuckDuckGo 搜', toSearch.startsWith('https://duckduckgo.com/?q=exa'), toSearch);
+      f.closeTab(ctx, nt.id);
+      await settle();
+
+      // 无痕窗口的新标签页: 方块照样有, 不写拦了多少
+      f.openPrivate();
+      await wait(300);
+      const pc = [...f.windows.values()].find((c) => c.private);
+      await settle(pc);
+      const pwc = pc.tabs[0].view.webContents;
+      check('无痕窗口的新标签页: 方块照样有, 不写拦了多少', urlOf(pc.tabs[0]) === 'home.html'
+        && JSON.stringify(await tiles(pwc)) === '["本机"]' && (await pwc.executeJavaScript('blockedEl.hidden', true)) === true);
+      pc.win.close();
+      await wait(800);
+      FV.remove(FV.list()[0].id);
+      f.favsChanged();
+    }
+    // ---- 乌龟播放器和设置页 (假的 YouTube 网页, 不上网) ----
+    {
+      const { session: S, net } = require('electron');
+      const ses = S.defaultSession;
+      const TU = f.turtle();
+      const html = (body) => new Response(`<!doctype html><meta charset=utf-8>${body}`, { headers: { 'content-type': 'text/html; charset=utf-8' } });
+      const YT = `<title>假的 YouTube</title><div id="player"><div class="html5-video-player" style="position:relative;width:640px;height:360px;background:#222"><video style="width:640px;height:360px"></video></div></div>
+        <a id="th" href="/watch?v=bbbbbbbbbbb" style="display:block;width:320px;height:180px;margin-top:20px"><img width="320" height="180" alt=""></a>`;
+      ses.protocol.handle('https', (req) => {
+        const u = new URL(req.url);
+        if (u.hostname === 'www.youtube.com') return html(YT);
+        if (u.hostname === 'www.youtube-nocookie.com') {
+          const id = u.pathname.split('/').pop();
+          if (id === 'errerrerrer') {
+            return html(`<title>坏视频 - YouTube</title><div class="ytp-error">x</div><script>window.ytcfg = { get: () => ({ embedded_player_response: JSON.stringify({ playabilityStatus: { status: 'UNPLAYABLE' } }) }) };</script>`);
+          }
+          return html(`<title>测试视频 - YouTube</title><video></video>`);
+        }
+        if (u.hostname === 'i.ytimg.com') return new Response('', { status: 404 });
+        return net.fetch(req, { bypassCustomProtocolHandlers: true });
+      });
+      const tab = () => activeTabOf();
+      const js = (code) => tab().view.webContents.executeJavaScript(code, true);
+      const ytState = `JSON.stringify({ ask: document.querySelector('.zhixin-turtle-ask')?.innerText || null, icon: !!document.querySelector('.zhixin-turtle-icon'),
+        thumb: document.querySelector('.zhixin-turtle-thumb')?.style.display || null, op: getComputedStyle(document.querySelector('video')).opacity })`;
+      const yt = async () => JSON.parse(await js(ytState));
+      const until = async (fn, ms = 4000) => { for (let i = 0; i < ms / 100 && !(await fn()); i++) await wait(100); };
+
+      check('乌龟播放器: 一开始是每次问', JSON.stringify(TU.values()) === '{"mode":"ask","interacted":false}');
+      f.go('https://www.youtube.com/watch?v=aaaaaaaaaaa');
+      await settle();
+      await until(async () => (await yt()).ask);
+      let st = await yt();
+      check('每次问: YouTube 视频上盖了一层, 视频藏起来', !!st.ask && st.ask.includes(T.turtleAsk) && st.ask.includes(T.turtleOn) && st.ask.includes(T.noThanks)
+        && st.ask.includes(T.rememberChoice) && st.op === '0', JSON.stringify(st));
+      await js(`document.querySelectorAll('.zhixin-turtle-ask button')[1].click(); 0`);
+      await until(async () => urlOf(tab()).startsWith('player.html'));
+      await settle();
+      await until(async () => tab().view.webContents.getTitle() === '测试视频', 4000);
+      check('点「打开」: 换成播放器, 没勾记住还是每次问', urlOf(tab()) === 'player.html?v=aaaaaaaaaaa' && TU.values().mode === 'ask', urlOf(tab()));
+      const ps = f.stateOf(ctx);
+      check('播放器: 标签上是视频的名字和小乌龟, 地址栏是 YouTube 的网址', tab().view.webContents.getTitle() === '测试视频'
+        && (tab().icon || '').startsWith('data:image/svg') && ps.url === 'https://www.youtube.com/watch?v=aaaaaaaaaaa', `${tab().view.webContents.getTitle()} ${ps.url}`);
+      check('播放器: 名字、勾、齿轮、在 YouTube 上看', await js(`document.getElementById('name').textContent === ${JSON.stringify(T.turtle)} && !document.getElementById('always').hidden
+        && !document.getElementById('always-box').checked && document.getElementById('yt').textContent === ${JSON.stringify(T.watchOnYouTube)} && !!document.getElementById('gear').querySelector('svg')`));
+      await js(`document.getElementById('info').click(); 0`);
+      await wait(200);
+      check('点「i」出一句话', await js(`!document.getElementById('tip').hidden && document.getElementById('tip').textContent === ${JSON.stringify(T.turtleInfo)}`));
+      await cap('turtle-player.png');
+      await js(`document.body.click(); 0`);
+      await js(`document.getElementById('yt').click(); 0`);
+      await until(async () => urlOf(tab()).startsWith('https://www.youtube.com/'));
+      await settle();
+      await wait(800);
+      st = await yt();
+      check('在 YouTube 上看: 回到 YouTube, 这次不问, 视频角上有小乌龟', urlOf(tab()) === 'https://www.youtube.com/watch?v=aaaaaaaaaaa' && !st.ask && st.icon && st.op === '1', `${urlOf(tab())} ${JSON.stringify(st)}`);
+
+      // 设置页
+      const ytTab = tab();
+      f.commands.settings(ctx);
+      await settle();
+      check('设置页: 六行', await js(`[...document.querySelectorAll('.set')].filter((r) => !r.hidden).length`) === (process.platform === 'darwin' ? 6 : 5));
+      check('设置页: 乌龟播放器是每次问, 书签栏开着', await js(`document.querySelector('.seg .on').dataset.v === 'ask' && document.getElementById('bar').checked
+        && [...document.querySelectorAll('.seg button')].map((b) => b.textContent).join() === ${JSON.stringify([T.modeAlways, T.modeAsk, T.modeNever].join())}`));
+      await cap('settings.png');
+      await js(`document.getElementById('bar').click(); 0`);
+      await wait(300);
+      check('设置页: 关掉书签栏', f.marks().bar === false);
+      await js(`document.getElementById('bar').click(); 0`);
+      await wait(300);
+      await js(`document.querySelector('.seg [data-v=always]').click(); 0`);
+      await wait(400);
+      check('设置页: 选「总是」', TU.values().mode === 'always' && (await js(`document.querySelector('.seg .on').dataset.v`)) === 'always' && f.marks().bar === true);
+      const setTab = tab();
+      f.selectTab(ctx, ytTab.id);
+      await settle();
+
+      // 总是: 地址栏打开、新标签、别的网站上的链接、YouTube 上点视频, 都换成播放器
+      f.go('https://www.youtube.com/watch?v=ccccccccccc&t=1m5s');
+      await settle();
+      check('总是: 地址栏打开 YouTube 视频 → 播放器 (带上时间)', urlOf(tab()) === 'player.html?v=ccccccccccc&t=65', urlOf(tab()));
+      const nt2 = f.addTab(ctx, 'https://youtu.be/ddddddddddd');
+      await settle();
+      check('总是: 新标签开 YouTube 视频 → 播放器', urlOf(nt2) === 'player.html?v=ddddddddddd', urlOf(nt2));
+      f.go(`${base}/iconpage`);
+      await settle();
+      await js(`location.href = 'https://www.youtube.com/watch?v=eeeeeeeeeee'; 0`);
+      await until(async () => urlOf(tab()).startsWith('player.html'));
+      check('总是: 别的网站上点的链接 → 播放器', urlOf(tab()) === 'player.html?v=eeeeeeeeeee', urlOf(tab()));
+      f.go('https://www.youtube.com/results?search_query=x');
+      await settle();
+      await wait(700);
+      await js(`document.getElementById('th').click(); 0`);
+      await until(async () => urlOf(tab()).startsWith('player.html'));
+      check('总是: 在 YouTube 上点视频 → 播放器', urlOf(tab()) === 'player.html?v=bbbbbbbbbbb', urlOf(tab()));
+      check('总是: 播放器上没有那个勾', await js(`document.getElementById('always').hidden`));
+
+      // 每次问: 鼠标移到小图上有小乌龟, 点了用播放器开
+      TU.set({ mode: 'ask' });
+      f.go('https://www.youtube.com/results?search_query=x');
+      await settle();
+      await wait(700);
+      await js(`document.getElementById('th').querySelector('img').dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); 0`);
+      await wait(200);
+      check('每次问: 鼠标移到视频小图上出现小乌龟', (await yt()).thumb === 'flex');
+      await js(`document.querySelector('.zhixin-turtle-thumb').click(); 0`);
+      await until(async () => urlOf(tab()).startsWith('player.html'));
+      check('点小图上的小乌龟 → 播放器', urlOf(tab()) === 'player.html?v=bbbbbbbbbbb', urlOf(tab()));
+
+      // 不用了 + 记住: 以后不问, 只有小乌龟
+      f.go('https://www.youtube.com/watch?v=fffffffffff');
+      await settle();
+      await until(async () => (await yt()).ask);
+      await js(`document.querySelector('.zhixin-turtle-ask input').click(); document.querySelectorAll('.zhixin-turtle-ask button')[0].click(); 0`);
+      await wait(800);
+      st = await yt();
+      check('不用了 + 记住: 盖的那层没了, 视频回来, 有小乌龟', !st.ask && st.icon && st.op === '1' && TU.values().interacted === true, JSON.stringify(st));
+      f.go('https://www.youtube.com/watch?v=ggggggggggg');
+      await settle();
+      await wait(1000);
+      st = await yt();
+      check('记住了以后: 别的视频也不问', !st.ask && st.icon, JSON.stringify(st));
+      f.selectTab(ctx, setTab.id);
+      await settle();
+      await js(`document.querySelector('.seg [data-v=never]').click(); 0`);
+      await wait(300);
+      await js(`document.querySelector('.seg [data-v=ask]').click(); 0`);
+      await wait(300);
+      check('设置里改回每次问: 又会问了', JSON.stringify(TU.values()) === '{"mode":"ask","interacted":false}');
+      TU.set({ mode: 'never' });
+      f.go('https://www.youtube.com/watch?v=hhhhhhhhhhh');
+      await settle();
+      await wait(1000);
+      st = await yt();
+      check('从不: 什么都没有', !st.ask && !st.icon && st.op === '1', JSON.stringify(st));
+
+      // 放不了: 写原因; 编号不对
+      const playerFile = require('node:url').pathToFileURL(require('node:path').join(__dirname, 'ui', 'player.html')).href;
+      tab().view.webContents.loadURL(`${playerFile}?v=errerrerrer`);
+      await settle();
+      await until(async () => js(`!document.getElementById('err').hidden`), 5000);
+      check('视频放不了: 写原因', await js(`!document.getElementById('err').hidden && document.getElementById('err').textContent === ${JSON.stringify(T.playerNoEmbed)} && !document.getElementById('video')`));
+      tab().view.webContents.loadURL(`${playerFile}?v=bad`);
+      await settle();
+      check('视频编号不对', await js(`!document.getElementById('err').hidden && document.getElementById('err').textContent === ${JSON.stringify(T.playerBadId)} && document.getElementById('yt').hidden`));
+
+      TU.set({ mode: 'ask', interacted: false });
+      f.closeTab(ctx, nt2.id);
+      f.closeTab(ctx, setTab.id);
+      ses.protocol.unhandle('https');
+      await settle();
+    }
     // ---- 记住密码 (本机的登录页, 每次现编的假账号) ----
     const fakeUser = 'tester-' + crypto.randomBytes(3).toString('hex');
     const fakePass = crypto.randomBytes(8).toString('hex');

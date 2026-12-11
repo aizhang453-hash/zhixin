@@ -8,14 +8,48 @@
 </head>
 <body class="home">
 <main>
+  <div id="mascot" aria-hidden="true"><svg viewBox="0 0 160 160"><defs><linearGradient id="gc" x1="0" y1="0" x2="0.3" y2="1"><stop offset="0" stop-color="#62c690"/><stop offset="1" stop-color="#2a7f55"/></linearGradient></defs>
+<ellipse cx="80" cy="152" rx="44" ry="5" fill="#000" opacity="0.12"/>
+<g stroke="#1f4a34" stroke-width="3" stroke-linejoin="round" stroke-linecap="round">
+  <ellipse cx="80" cy="108" rx="52" ry="42" fill="url(#gc)"/>
+  <path d="M33 92 L46 96 M127 92 L114 96 M30 116 L44 114 M130 116 L116 114" fill="none" stroke-width="2.4"/>
+  <ellipse cx="60" cy="146" rx="13" ry="8" fill="#a6d98a"/>
+  <ellipse cx="100" cy="146" rx="13" ry="8" fill="#a6d98a"/>
+  <ellipse cx="80" cy="114" rx="33" ry="34" fill="#f6e7ae"/>
+  <path d="M50 104 H110 M50 124 H110 M80 82 V146" fill="none" stroke-width="2.2"/>
+  <ellipse cx="44" cy="112" rx="9" ry="14" fill="#c4eaa4" transform="rotate(25 44 112)"/>
+  <ellipse cx="116" cy="112" rx="9" ry="14" fill="#c4eaa4" transform="rotate(-25 116 112)"/>
+  <ellipse cx="80" cy="60" rx="36" ry="32" fill="#c4eaa4"/>
+</g>
+<circle cx="66" cy="60" r="7" fill="#1f4a34"/><circle cx="63.55" cy="57.34" r="2.52" fill="#fff"/><circle cx="94" cy="60" r="7" fill="#1f4a34"/><circle cx="91.55" cy="57.34" r="2.52" fill="#fff"/><ellipse cx="55" cy="72" rx="5" ry="3" fill="#ff8f8f" opacity="0.55"/><ellipse cx="105" cy="72" rx="5" ry="3" fill="#ff8f8f" opacity="0.55"/>
+<path d="M73 74 Q80 80 87 74" fill="none" stroke="#1f4a34" stroke-width="2.6" stroke-linecap="round"/>
+<g transform="translate(80 29) scale(1)" stroke="#1f4a34" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round">
+  <path d="M0 0 C0 -6 0.5 -11 1.5 -16" fill="none"/>
+  <path d="M1 -9 C-6 -9 -14 -12 -16 -21 C-8 -22 -1 -18 1 -9 Z" fill="#7fd65a"/>
+  <path d="M1.5 -13 C3 -22 10 -28 19 -27 C18 -18 10 -13 1.5 -13 Z" fill="#7fd65a"/></g>
+</svg></div>
+  <div id="mode">
+    <button type="button" data-mode="search" class="on"><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L20 20"/></svg><span id="mode-search"></span></button>
+    <button type="button" data-mode="ai"><svg viewBox="0 0 24 24"><path d="M12 4c4.7 0 8.5 3.1 8.5 7s-3.8 7-8.5 7c-1 0-2-.1-2.9-.4L5 19.5l1.2-3.4C4.6 14.8 3.5 13 3.5 11c0-3.9 3.8-7 8.5-7z"/><path d="M12 8.2l.9 1.9 1.9.9-1.9.9-.9 1.9-.9-1.9-1.9-.9 1.9-.9z" class="fill"/></svg><span>Duck.ai</span></button>
+  </div>
   <form id="f">
     <input id="q" type="search" autofocus autocomplete="off" spellcheck="false">
   </form>
+  <section id="favs"></section>
+  <p id="blocked" hidden></p>
   <section id="pick" hidden>
     <h2 id="pick-title"></h2>
     <div id="pick-list"></div>
   </section>
 </main>
+<dialog id="dlg">
+  <form method="dialog" id="dlg-form">
+    <h2 id="dlg-title"></h2>
+    <input id="dlg-name" type="text" autocomplete="off" spellcheck="false">
+    <input id="dlg-url" type="text" autocomplete="off" spellcheck="false">
+    <div class="btns"><button type="button" id="dlg-cancel"></button><button type="submit" id="dlg-ok" class="main"></button></div>
+  </form>
+</dialog>
 <script src="strings.js"></script>
 <script src="tourl.js"></script>
 <script src="home.js"></script>

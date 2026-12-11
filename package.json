@@ -76,6 +76,7 @@
   },
   "dependencies": {
     "@duckduckgo/autoconsent": "^18.22.0",
-    "@ghostery/adblocker-electron": "^2.20.3"
+    "@ghostery/adblocker-electron": "^2.20.3",
+    "tldts-experimental": "^7.6.6"
   }
 }

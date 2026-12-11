@@ -9,6 +9,8 @@
   --shadow: rgba(32, 33, 36, 0.18);
   --accent: #1a73e8;
   --hover: rgba(0, 0, 0, 0.06);
+  --tile: #f1f3f4;
+  --on: #ffffff;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -20,6 +22,8 @@
     --shadow: rgba(0, 0, 0, 0.4);
     --accent: #8ab4f8;
     --hover: rgba(255, 255, 255, 0.08);
+    --tile: #303134;
+    --on: #4a4c50;
   }
 }
 
@@ -37,9 +41,146 @@ body.home {
 }
 body.home main {
   width: min(600px, 86vw);
-  margin-top: 30vh;
+  margin-top: 14vh;
+  padding-bottom: 40px;
 }
 body.home.picking main { margin-top: 12vh; }
+body.home.picking #mascot, body.home.picking #mode, body.home.picking #favs, body.home.picking #blocked { display: none; }
+
+/* 吉祥物小乌龟 */
+#mascot { display: flex; justify-content: center; margin-bottom: 18px; }
+#mascot svg { width: 132px; height: 132px; }
+
+/* 搜索 / Duck.ai */
+#mode {
+  display: flex;
+  width: max-content;
+  margin: 0 auto 16px;
+  padding: 3px;
+  border-radius: 20px;
+  background: var(--tile);
+}
+#mode button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 16px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+#mode button.on { background: var(--on); color: var(--fg); box-shadow: 0 1px 3px var(--shadow); }
+#mode svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+#mode svg .fill { fill: currentColor; stroke: none; }
+
+/* 常用网站 */
+#favs {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px 6px;
+  margin: 40px auto 0;
+}
+.fav {
+  box-sizing: border-box;
+  width: 88px;
+  padding: 8px 4px 6px;
+  border-radius: 14px;
+  color: var(--fg);
+  text-decoration: none;
+  text-align: center;
+  cursor: pointer;
+  border: 0;
+  background: none;
+  font: inherit;
+}
+.fav:hover { background: var(--hover); }
+.fav.dragging { opacity: 0.35; }
+.fav .tile {
+  width: 56px;
+  height: 56px;
+  margin: 0 auto 7px;
+  display: grid;
+  place-items: center;
+  border-radius: 16px;
+  background: var(--tile);
+}
+.fav .tile img { width: 28px; height: 28px; border-radius: 4px; }
+.fav .letter {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  font-size: 15px;
+  font-weight: 600;
+}
+.fav .plus { width: 22px; height: 22px; fill: none; stroke: var(--muted); stroke-width: 2; stroke-linecap: round; }
+.fav .label {
+  display: block;
+  font-size: 12.5px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.fav.add .label { color: var(--muted); }
+
+/* 拦了多少 */
+#blocked {
+  margin: 30px 0 0;
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+/* 添加、修改网站的小框 */
+#dlg {
+  width: 340px;
+  padding: 20px;
+  border: 0;
+  border-radius: 14px;
+  background: var(--field);
+  color: var(--fg);
+  box-shadow: 0 8px 30px var(--shadow);
+}
+#dlg::backdrop { background: rgba(0, 0, 0, 0.25); }
+#dlg h2 { margin: 0 0 14px; font-size: 16px; }
+#dlg input {
+  box-sizing: border-box;
+  width: 100%;
+  height: 36px;
+  margin-bottom: 10px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  outline: none;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-size: 14px;
+}
+#dlg input:focus { border-color: var(--accent); }
+#dlg input.bad { border-color: #d93025; }
+#dlg .btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+#dlg .btns button {
+  height: 32px;
+  padding: 0 16px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+#dlg .btns button.main { border-color: var(--accent); background: var(--accent); color: var(--bg); }
+#dlg .btns button.main:disabled { opacity: 0.5; cursor: default; }
 #q {
   box-sizing: border-box;
   width: 100%;
@@ -278,3 +419,68 @@ body.danger .acts { display: flex; align-items: center; gap: 22px; }
 body.danger .btn { border: 0; background: #fff; color: #b3261e; font: inherit; font-size: 15px; cursor: pointer; }
 body.danger .anyway { border: 0; padding: 0; background: none; color: rgba(255, 255, 255, 0.75); font: inherit; font-size: 14px; text-decoration: underline; cursor: pointer; }
 body.danger .anyway:hover { color: #fff; }
+/* 设置页 */
+body.settings .box { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+body.settings .set {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 52px;
+  padding: 0 18px;
+  font-size: 15px;
+}
+body.settings .set + .set { border-top: 1px solid var(--line); }
+body.settings .set[hidden], body.settings [hidden] { display: none; }
+body.settings .set > span:first-child { flex: 1; }
+body.settings .muted { color: var(--muted); font-size: 14px; }
+body.settings .seg { display: flex; padding: 3px; border-radius: 9px; background: var(--tile); }
+body.settings .seg button {
+  height: 28px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+body.settings .seg button.on { background: var(--on); color: var(--fg); box-shadow: 0 1px 3px var(--shadow); }
+body.settings .act {
+  height: 32px;
+  padding: 0 16px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+body.settings .act:hover { background: var(--hover); }
+body.settings label.set { cursor: pointer; }
+.switch {
+  appearance: none;
+  position: relative;
+  width: 38px;
+  height: 22px;
+  margin: 0;
+  border-radius: 11px;
+  background: var(--line);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  transition: left 0.15s;
+}
+.switch:checked { background: var(--accent); }
+.switch:checked::after { left: 18px; }

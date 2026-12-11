@@ -11,6 +11,8 @@ const dl = require('./downloads.js');
 const { jsonFile } = require('./jsonfile.js');
 const { createHistory } = require('./history.js');
 const { createBookmarks } = require('./bookmarks.js');
+const { createFavorites, hostOf } = require('./favorites.js');
+const { createStats } = require('./stats.js');
 const { parseSuggest } = require('./suggest.js');
 const adblock = require('./adblock.js');
 const consent = require('./consent.js');
@@ -23,6 +25,7 @@ const { createDanger } = require('./danger.js');
 const { createUpdater } = require('./updater.js');
 const { createTranslator } = require('./translate.js');
 const { createDuckMail } = require('./duckmail.js');
+const { createTurtle, ytVideo, isYouTube, watchUrl } = require('./turtle.js');
 
 let T; // 界面上的字, 跟着电脑的语言 (app 准备好以后才知道)
 
@@ -41,6 +44,8 @@ if (SHOT) {
   app.setPath('downloads', path.join(SHOT, 'downloads')); // 测试下载的东西也不放进真的下载文件夹
   require('node:fs').mkdirSync(path.join(SHOT, 'downloads'), { recursive: true });
   app.commandLine.appendSwitch('mute-audio');
+  // 主程序出错时 Electron 本来会弹个框等人点; 测试窗口在后面、没人点, 会一直卡住 → 只写进日志
+  process.on('uncaughtException', (e) => console.error('主程序出错!', e));
   // 测试窗口在别的窗口后面时系统会让它慢下来 (定时器拖延), 测试就不准了
   app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
   app.commandLine.appendSwitch('disable-renderer-backgrounding');
@@ -69,16 +74,19 @@ const isPage = (url, name) => {
   }
 };
 const pageUrl = (name) => pathToFileURL(path.join(UI, name)).href;
-const OWN_PAGES = ['home.html', 'error.html', 'history.html', 'bookmarks.html', 'passwords.html', 'import.html', 'danger.html'];
+const OWN_PAGES = ['home.html', 'error.html', 'history.html', 'bookmarks.html', 'passwords.html', 'import.html', 'danger.html', 'player.html', 'settings.html'];
 const isWeb = (url) => /^https?:/i.test(url || '');
 
 let hist; // 历史记录 (history.js)
 let marks; // 书签 (bookmarks.js)
+let favs; // 新标签页上的常用网站 (favorites.js)
+let stats; // 最近 7 天拦了多少广告和跟踪器 (stats.js)
 let sessionStore; // 上次开着的标签 (session.json)
 let quitting = false;
 let perms; // 网站权限 (平常窗口的, 存盘)
 let pwds; // 存着的密码
 let duck; // DuckDuckGo 邮箱 (duckmail.js)
+let turtle; // 乌龟播放器的选择 (turtle.js)
 
 const windows = new Map(); // 工具栏的 webContents 编号 -> 窗口 { win, tabs, active }
 let nextTabId = 1;
@@ -89,8 +97,13 @@ const partnerOf = (ctx, tab) => (tab.pair ? ctx.tabs.find((t) => t.id === tab.pa
 
 // 地址栏里显示的网址: 首页不显示, 打不开的提示页显示原来要打开的网址
 function shownUrl(url) {
-  if (['home.html', 'history.html', 'bookmarks.html', 'passwords.html', 'import.html'].some((n) => isPage(url, n))) return '';
+  if (['home.html', 'history.html', 'bookmarks.html', 'passwords.html', 'import.html', 'settings.html'].some((n) => isPage(url, n))) return '';
   if (isPage(url, 'error.html') || isPage(url, 'danger.html')) return new URL(url).searchParams.get('url') || '';
+  if (isPage(url, 'player.html')) { // 乌龟播放器: 显示这个视频在 YouTube 上的网址
+    const q = new URL(url).searchParams;
+    const v = ytVideo(`https://www.youtube.com/watch?v=${q.get('v')}&t=${q.get('t') || 0}`);
+    return v ? watchUrl(v) : '';
+  }
   return url;
 }
 
@@ -227,7 +240,7 @@ function go(ctx, text) {
     tab.pwSave = null; // 自己去别的网页了: 存不存密码的小框不问了
     updatePwSave(ctx);
   }
-  pageOf(ctx).loadURL(url).catch(() => {}); // 打不开的在 did-fail-load 里管
+  pageOf(ctx).loadURL(playerFor(tab, url) || url).catch(() => {}); // 打不开的在 did-fail-load 里管
   pageOf(ctx).focus();
 }
 
@@ -254,7 +267,7 @@ function addTab(ctx, url = HOME_URL, { background = false, after = null, at = nu
       if (!view.webContents.isDestroyed() && !view.webContents.navigationHistory.length()) view.webContents.loadURL(HOME_URL).catch(() => {});
     });
   } else {
-    view.webContents.loadURL(url).catch(() => {});
+    view.webContents.loadURL(playerFor(null, url) || url).catch(() => {});
   }
   if (background) send(ctx);
   else selectTab(ctx, tab.id);
@@ -450,6 +463,18 @@ function wireTab(ctx, tab) {
     wc.on(ev, update);
   }
   wc.on('did-start-loading', () => { tab.pickJson = null; update(); });
+  // 选了「总是」用乌龟播放器: 别的网站上点了 YouTube 视频的链接, 换成播放器
+  wc.on('will-navigate', (e) => {
+    const to = playerFor(tab, e.url);
+    if (to) {
+      e.preventDefault();
+      wc.loadURL(to).catch(() => {});
+    }
+  });
+  // 乌龟播放器里的视频开好了: 读视频的名字、看放不放得了
+  wc.on('did-frame-finish-load', (_e, isMain) => {
+    if (!isMain && isPage(wc.getURL(), 'player.html')) watchPlayer(wc);
+  });
   // 换了网页: 还没回答的权限询问算不允许
   wc.on('did-start-navigation', (e) => {
     if (e.isMainFrame && !e.isSameDocument && tab.permQ?.length) {
@@ -493,7 +518,7 @@ function wireTab(ctx, tab) {
     }
   });
   wc.on('page-favicon-updated', (_e, icons) => {
-    tab.icon = icons.find((u) => /^(https?|data):/i.test(u)) || null;
+    tab.icon = icons.find((u) => /^(https?|data):/i.test(u)) || (isPage(wc.getURL(), 'player.html') ? turtleIcon() : null);
     if (tab.visit && tab.icon && !tab.icon.startsWith('data:')) hist.update(tab.visit, { icon: tab.icon });
     const b = tab.icon && !tab.icon.startsWith('data:') && !ctx.private && marks.find(wc.getURL());
     if (b && !b.icon) { // 搬过来时没有图标的书签, 打开过一次就有了
@@ -501,6 +526,8 @@ function wireTab(ctx, tab) {
       marks.edit(b.id, {});
       bookmarksChanged();
     }
+    // 新标签页上还没有图标的常用网站, 打开过一次就有了
+    if (tab.icon && !tab.icon.startsWith('data:') && !ctx.private && favs.setIcon(wc.getURL(), tab.icon)) favsChanged();
     update();
   });
   wc.on('page-title-updated', (_e, title) => {
@@ -948,6 +975,7 @@ function bookmarksChanged() {
     send(ctx);
     for (const t of ctx.tabs) {
       if (isPage(t.view.webContents.getURL(), 'bookmarks.html')) t.view.webContents.send('page', 'changed');
+      if (isPage(t.view.webContents.getURL(), 'settings.html')) t.view.webContents.send('page', 'changed');
     }
   }
   const item = Menu.getApplicationMenu()?.getMenuItemById('bmbar');
@@ -1194,6 +1222,35 @@ ipcMain.on('suggest', (e, action, arg, box) => {
   }
 });
 
+// ---- 新标签页: 常用网站、拦了多少 ----
+function favsChanged() {
+  for (const ctx of windows.values()) {
+    for (const t of ctx.tabs) {
+      const wc = t.view.webContents;
+      if (!wc.isDestroyed() && isPage(wc.getURL(), 'home.html')) wc.send('page', { favs: favs.list() });
+    }
+  }
+}
+
+// 加常用网站时先找找有没有这个网站的图标: 开着的标签、历史记录里的 (平常窗口的)
+function iconFor(url) {
+  const h = hostOf(url);
+  if (!h) return null;
+  const ok = (u) => !!u && /^https?:/i.test(u);
+  for (const ctx of windows.values()) {
+    if (ctx.private) continue;
+    for (const t of ctx.tabs) if (ok(t.icon) && hostOf(t.view.webContents.getURL()) === h) return t.icon;
+  }
+  const v = hist.list({ q: h, limit: 50 }).items.find((x) => ok(x.icon) && hostOf(x.url) === h);
+  return v ? v.icon : null;
+}
+
+// 常用网站的网址: 要像网址 (像 github.com), 不像就不收
+function favUrl(text) {
+  const u = toUrl(String(text || ''));
+  return u && isWeb(u) && !u.startsWith(toUrl.SEARCH) ? u : null;
+}
+
 // ---- 历史记录页、书签管理页 (自己的页面, 开在标签里) ----
 function openPage(ctx, name) {
   const tab = ctx.tabs.find((t) => isPage(t.view.webContents.getURL(), name));
@@ -1224,6 +1281,26 @@ ipcMain.handle('page', async (e, action, arg) => {
       if (p) tellPanel(p, { sel: Number(arg) });
     } else if (action === 'suggestHide' && ctx.sug?.from === e.sender) {
       hideSuggest(ctx);
+    } else if (action === 'home') {
+      return { favs: favs.list(), max: favs.MAX, blocked: ctx.private ? null : stats.week() };
+    } else if (action === 'blocked') {
+      return ctx.private ? null : stats.week();
+    } else if (action === 'favAdd' || action === 'favEdit') {
+      const url = favUrl(arg?.url);
+      if (!url) return false;
+      const ok = action === 'favAdd'
+        ? !!favs.add(url, arg?.title, ctx.private ? null : iconFor(url))
+        : favs.edit(Number(arg?.id), { url, title: String(arg?.title ?? '') });
+      if (ok) favsChanged();
+      return ok;
+    } else if (action === 'favMove') {
+      if (favs.move(Number(arg?.id), Number(arg?.to))) favsChanged();
+    } else if (action === 'favMenu') {
+      const id = Number(arg);
+      Menu.buildFromTemplate([
+        { label: T.edit, click: () => { if (!e.sender.isDestroyed()) e.sender.send('page', { editFav: id }); } },
+        { label: T.remove, click: () => { if (favs.remove(id)) favsChanged(); } },
+      ]).popup({ window: ctx.win });
     }
     return undefined;
   }
@@ -1280,6 +1357,42 @@ ipcMain.handle('page', async (e, action, arg) => {
     }
     return null;
   }
+  if (isPage(url, 'player.html')) {
+    const where = tabOfWc(e.sender);
+    if (action === 'info') return turtle.values();
+    if (action === 'always') {
+      turtle.set({ mode: arg ? 'always' : 'ask' });
+      turtleChanged();
+      return true;
+    }
+    if (action === 'settings') { if (where) openPage(where.ctx, 'settings.html'); return true; }
+    if (action === 'youtube') { if (where) playerToYouTube(where.tab); return true; }
+    return null;
+  }
+  if (isPage(url, 'settings.html')) {
+    const where = tabOfWc(e.sender);
+    if (action === 'get') return { turtle: turtle.values().mode, bar: marks.bar, isDefault: isDefault(), mac };
+    if (action === 'turtle') {
+      turtle.set({ mode: arg, ...(arg === 'ask' ? { interacted: false } : {}) }); // 改回每次问: YouTube 上又会问了
+      turtleChanged();
+      return true;
+    }
+    if (action === 'bar') {
+      marks.bar = !!arg;
+      bookmarksChanged();
+      return true;
+    }
+    if (action === 'setDefault') { // 测试时绝不改 (会真的改掉电脑的默认浏览器)
+      if (!SHOT) setDefault();
+      return isDefault();
+    }
+    if (action === 'passwords' || action === 'import') {
+      if (where) openPage(where.ctx, action === 'import' ? 'import.html' : 'passwords.html');
+      return true;
+    }
+    if (action === 'fire') return fire(where?.ctx);
+    return null;
+  }
   if (isPage(url, 'import.html')) {
     if (action === 'info') return { profiles: chrome.profiles(chromeOpts.dir), passwords: mac };
     if (action === 'run') return importChrome(arg);
@@ -1298,6 +1411,113 @@ ipcMain.handle('page', async (e, action, arg) => {
     return out;
   }
   return null;
+});
+
+// ---- 乌龟播放器 (照 DuckDuckGo 的 Duck Player 做): YouTube 视频换成自己的一页放 (ui/player.html) ----
+let turtleIconUrl = null; // 乌龟播放器的标签上显示小乌龟
+const turtleIcon = () => (turtleIconUrl ||= 'data:image/svg+xml;base64,' + require('node:fs').readFileSync(path.join(UI, 'turtle.svg')).toString('base64'));
+const playerUrl = (v) => `${pageUrl('player.html')}?v=${v.id}${v.t > 0 ? `&t=${v.t}` : ''}`;
+const EMBED = /^https:\/\/www\.youtube-nocookie\.com\/embed\//;
+const embedFrame = (wc) => wc.mainFrame.frames.find((f) => EMBED.test(f.url));
+
+// 选了「总是」: 打开 YouTube 视频换成播放器的网址; 在播放器里点了「在 YouTube 上看」的那个视频放过
+function playerFor(tab, url) {
+  if (!turtle || turtle.values().mode !== 'always') return null;
+  const v = ytVideo(url);
+  if (!v || tab?.ytAllow === v.id) return null;
+  return playerUrl(v);
+}
+
+// 在视频里读: 名字、放不了的原因 (照 DuckDuckGo 认的那几种; 别的就让 YouTube 自己写)
+const PROBE = `(() => {
+  const title = (document.title || '').replace(/ - YouTube$/, '');
+  const box = document.querySelector('.ytp-error, yt-player-interstitial-renderer');
+  if (!box || !box.getClientRects().length) return { title };
+  if (document.querySelector('[href*="//support.google.com/youtube/answer/3037019"]')) return { title, err: 'bot' };
+  let ps = null;
+  try { ps = JSON.parse(ytcfg.get('PLAYER_VARS').embedded_player_response).playabilityStatus; } catch {}
+  const s = JSON.stringify(ps || {});
+  if (/AgeGate|AGE_(VERIFICATION|CHECK)/.test(s)) return { title, err: 'age' };
+  if (ps && ps.status === 'LOGIN_REQUIRED') return { title, err: 'bot' };
+  if (ps && ps.status === 'UNPLAYABLE') return { title, err: 'noEmbed' };
+  return { title };
+})()`;
+const playerWatch = new WeakMap();
+function watchPlayer(wc) {
+  clearInterval(playerWatch.get(wc));
+  let n = 0;
+  let shown = '';
+  const timer = setInterval(async () => {
+    const f = !wc.isDestroyed() && isPage(wc.getURL(), 'player.html') && embedFrame(wc);
+    if (!f || ++n > 30) return clearInterval(timer);
+    const r = await f.executeJavaScript(PROBE).catch(() => null);
+    if (wc.isDestroyed() || !r) return;
+    if (r.title && r.title !== 'YouTube' && r.title !== shown) {
+      shown = r.title;
+      wc.send('page', { title: r.title });
+    }
+    if (r.err) {
+      clearInterval(timer);
+      wc.send('page', { error: r.err });
+    }
+  }, 1000);
+  playerWatch.set(wc, timer);
+}
+
+// 播放器里点「在 YouTube 上看」: 从现在放到的地方接着看, 这一次不再换回播放器
+async function playerToYouTube(tab) {
+  const wc = tab.view.webContents;
+  const q = new URL(wc.getURL()).searchParams;
+  const v = ytVideo(`https://www.youtube.com/watch?v=${q.get('v')}&t=${q.get('t') || 0}`);
+  if (!v) return;
+  const f = embedFrame(wc);
+  const now = f ? await f.executeJavaScript('(() => { const v = document.querySelector("video"); return v && !v.ended ? Math.floor(v.currentTime) : 0; })()').catch(() => 0) : 0;
+  if (now > 0) v.t = now;
+  tab.ytAllow = v.id;
+  if (!wc.isDestroyed()) wc.loadURL(watchUrl(v)).catch(() => {});
+}
+
+// 改了选择: 开着的设置页跟着变
+function turtleChanged() {
+  for (const ctx of windows.values()) {
+    for (const t of ctx.tabs) if (isPage(t.view.webContents.getURL(), 'settings.html')) t.view.webContents.send('page', 'changed');
+  }
+}
+
+// YouTube 网页里的小脚本 (turtle-preload.js) 问: 现在选的什么、这个视频是不是刚从播放器出来的、要显示的字
+// (刚打开的网页, 主程序这边记的网址可能还是上一页的, 所以网址由小脚本一起带来; 只认最外层)
+const topFrame = (e) => !!e.senderFrame && !e.senderFrame.parent;
+ipcMain.on('zhixin-turtle', (e, id, href) => {
+  let r = null;
+  try {
+    if (turtle && topFrame(e) && (isYouTube(e.senderFrame.url) || isYouTube(String(href)))) {
+      const tab = tabOfWc(e.sender)?.tab;
+      r = {
+        ...turtle.values(),
+        allow: !!tab && !!id && tab.ytAllow === id,
+        T: { name: T.turtle, ask: T.turtleAsk, on: T.turtleOn, no: T.noThanks, remember: T.rememberChoice, open: T.turtleOpenHere },
+      };
+    }
+  } catch { /* 出错就当没有 */ }
+  e.returnValue = r;
+});
+// YouTube 网页里点了: open 用播放器打开 (remember = 以后都这样); no 不用了 (remember = 以后不问)
+ipcMain.handle('zhixin-turtle-do', (e, arg) => {
+  if (!turtle || !topFrame(e) || !(isYouTube(e.senderFrame.url) || isYouTube(String(arg?.href)))) return false;
+  if (!tabOfWc(e.sender)) return false;
+  if (arg?.act === 'open') {
+    const v = ytVideo(`https://www.youtube.com/watch?v=${arg.id}&t=${arg.t | 0}`);
+    if (arg.remember) turtle.set({ mode: 'always' });
+    turtleChanged();
+    if (v) e.sender.loadURL(playerUrl(v)).catch(() => {});
+    return !!v;
+  }
+  if (arg?.act === 'no') {
+    if (arg.remember) turtle.set({ interacted: true });
+    turtleChanged();
+    return true;
+  }
+  return false;
 });
 
 // ---- 危险网站: 打开名单上的网站时换成红色警告页 (名单见 danger.js) ----
@@ -1458,12 +1678,14 @@ async function grant(kinds, cb) {
   cb(true);
 }
 
-function setupSession(ses, p) {
+function setupSession(ses, p, count = false) {
   permsOf.set(ses, p);
-  adblock.attach(ses);
+  adblock.attach(ses, { onBlocked: count ? () => stats?.add() : undefined }); // 只数平常窗口拦下的
   consent.attach(ses);
   gpc.attach(ses);
+  gpc.setPlayerCheck((d) => !!d.webContents && !d.webContents.isDestroyed() && isPage(d.webContents.getURL(), 'player.html'));
   ses.registerPreloadScript({ type: 'frame', filePath: path.join(__dirname, 'translate-preload.js') }); // 网页翻译
+  ses.registerPreloadScript({ type: 'frame', filePath: path.join(__dirname, 'turtle-preload.js') }); // YouTube 上问要不要用乌龟播放器
   dl.track(ses, downloadsChanged);
   ses.setPermissionRequestHandler((wc, permission, cb, details) => {
     if (ALWAYS.has(permission)) return cb(true);
@@ -1972,6 +2194,7 @@ const commands = {
   star: (c) => c.win.webContents.send('click-star'),
   passwords: (c) => openPage(c, 'passwords.html'),
   importChrome: (c) => openPage(c, 'import.html'),
+  settings: (c) => openPage(c, 'settings.html'),
 };
 
 // restore: 找回关掉的窗口时的记录 { tabs, active, bounds }
@@ -2126,6 +2349,8 @@ function buildMenu() {
       label: name,
       submenu: [
         { role: 'about', label: m.about + name },
+        { type: 'separator' },
+        { label: T.settingsMenu, accelerator: 'CmdOrCtrl+,', click: run('settings') },
         { id: 'setDefault', label: T.setDefault, click: setDefault },
         { type: 'separator' },
         { label: T.passwords, click: run('passwords') },
@@ -2151,7 +2376,7 @@ function buildMenu() {
         { type: 'separator' },
         { label: m.addressBar, accelerator: 'CmdOrCtrl+L', click: run('focusBar') },
         { label: T.print, accelerator: 'CmdOrCtrl+P', click: run('print') },
-        ...(mac ? [] : [{ type: 'separator' }, { label: T.passwords, click: run('passwords') }, { type: 'separator' }, { role: 'quit', label: m.quit.trim() }]),
+        ...(mac ? [] : [{ type: 'separator' }, { label: T.settingsMenu, accelerator: 'CmdOrCtrl+,', click: run('settings') }, { label: T.passwords, click: run('passwords') }, { type: 'separator' }, { role: 'quit', label: m.quit.trim() }]),
       ],
     },
     {
@@ -2279,7 +2504,9 @@ app.whenReady().then(() => {
   T = strings(app.getLocale(), process.platform);
   const ud = app.getPath('userData');
   adblock.init(jsonFile(path.join(ud, 'adblock.json'), {}));
-  if (SHOT) {
+  if (SHOT && (process.env.BROWSER_SHOT_URL || process.env.BROWSER_SHOT_TURTLE)) {
+    adblock.load(ud); // 查真网页时用真的名单 (存在测试的资料夹里)
+  } else if (SHOT) {
     adblock.useRules('/zhixin-test-ad.\n##.zhixin-test-banner'); // 测试不从网上拿名单, 用两条自己的规则
     // 测试时不真的去搜 (连着搜几次就要验证是不是机器人)
     if (!process.env.BROWSER_SHOT_SEARCH && !process.env.BROWSER_SHOT_DDGMAIL) adblock.setCancelAlso((u) => /^https?:\/\/([^/]*\.)?duckduckgo\.com\//i.test(u));
@@ -2321,7 +2548,13 @@ app.whenReady().then(() => {
   pwds = createPasswords(jsonFile(path.join(ud, 'passwords.json'), {}), crypt);
   const duckStore = jsonFile(path.join(ud, 'duckmail.json'), {}, 0);
   duck = createDuckMail(duckStore, crypt, (u, o) => net.fetch(u, o));
-  setupSession(session.defaultSession, perms);
+  const favStore = jsonFile(path.join(ud, 'favorites.json'), {});
+  const turtleStore = jsonFile(path.join(ud, 'turtle.json'), {}, 0);
+  turtle = createTurtle(turtleStore);
+  const statStore = jsonFile(path.join(ud, 'blocked.json'), {}, 10000);
+  favs = createFavorites(favStore);
+  stats = createStats(statStore);
+  setupSession(session.defaultSession, perms, true);
   const histStore = jsonFile(path.join(ud, 'history.json'), {}, 3000);
   const markStore = jsonFile(path.join(ud, 'bookmarks.json'), {});
   sessionStore = jsonFile(path.join(ud, 'session.json'), {}, 0);
@@ -2351,6 +2584,9 @@ app.whenReady().then(() => {
     translator?.stop();
     histStore.flush();
     markStore.flush();
+    favStore.flush();
+    turtleStore.flush();
+    statStore.flush();
     sessionStore.flush();
     updater?.applyOnQuit(); // 下载好了新版本: 关掉以后换上, 下次打开就是新的
   });
@@ -2372,7 +2608,8 @@ app.whenReady().then(() => {
       pageMenu, openFind, toggleDownloads, dl, activeTab,
       hist: () => hist, marks: () => marks, chromeOpts, danger, translator: () => translator, startTr, stopTr, openTr, sessionData, restoreSession, saveSessionNow, panels: (c) => c.panels, bookmarksChanged,
       adblock, perms: () => perms, openPrivate, privateSes: () => privateSes, pwds: () => pwds, consent, fire,
-      isDefault, duck: () => duck,
+      isDefault, duck: () => duck, favs: () => favs, stats: () => stats, favsChanged, adblockReady: () => adblock.ready(),
+      turtle: () => turtle, stateOf,
     });
   }
 
