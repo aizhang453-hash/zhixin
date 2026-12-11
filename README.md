@@ -11,9 +11,12 @@
 - 全部自动检查 (苹果电脑, 会弹窗口、截图): `BROWSER_SHOT=<放截图的文件夹> npx electron .`
 - 打包苹果版: `npm run mac` (在 `dist/mac-arm64/Zhixin.app`)
 - 打包 Windows 版: `npm run win`
+- 发布苹果版 (自动更新用的 zip): `scripts/release-mac.sh`, 把 `dist/Zhixin-版本-mac-arm64.zip` 传到 GitHub 发布页
 
 ## 用到的别人的东西
 
 - [Electron](https://www.electronjs.org/) (MIT)
 - 拦广告和跟踪器: [@ghostery/adblocker-electron](https://github.com/ghostery/adblocker) (MPL-2.0), 名单来自 EasyList、EasyPrivacy、uBlock Origin、EasyList China
 - 自动拒绝 Cookie 弹窗: [@duckduckgo/autoconsent](https://github.com/duckduckgo/autoconsent) (MPL-2.0)
+- 网页翻译: Firefox 的翻译引擎 [bergamot-translator](https://github.com/browsermt/bergamot-translator) (MPL-2.0, `src/vendor/bergamot-translator.js` 来自 Firefox 源码), 翻译模型是 Mozilla 公开的 [Firefox 翻译模型](https://github.com/mozilla/firefox-translations-models), 第一次用时从 Mozilla 下载
+- 危险网站名单: [malware-filter](https://gitlab.com/malware-filter) 的 URLhaus 名单 (CC0 / MIT) 和钓鱼网站名单 (CC BY-SA 4.0, 来源 OpenPhish、PhishTank 等)

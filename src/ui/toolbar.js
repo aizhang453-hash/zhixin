@@ -59,6 +59,9 @@ newTabBtn.addEventListener('click', () => browser.tab('new'));
 
 const GLOBE = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3z"/></svg>';
 const CROSS = '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+const SPEAKER = '<svg viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9a4.2 4.2 0 010 6M18.2 6.5a7.8 7.8 0 010 11"/></svg>';
+const FOLDER = '<svg viewBox="0 0 24 24"><path d="M3.5 6.5a1 1 0 011-1h5l2 2.2h8a1 1 0 011 1v9.8a1 1 0 01-1 1h-15a1 1 0 01-1-1z"/></svg>';
+const MUTED = '<svg viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M16 9.5l5 5M21 9.5l-5 5"/></svg>';
 const tabEls = new Map(); // 标签编号 -> 那个标签的元素
 
 function makeTab(id) {
@@ -69,11 +72,13 @@ function makeTab(id) {
   icon.className = 'icon';
   const title = document.createElement('span');
   title.className = 'title';
+  const snd = document.createElement('button'); // 喇叭: 点了静音、再点取消
+  snd.className = 'snd';
   const x = document.createElement('button');
   x.className = 'x';
   x.title = T.closeTab;
   x.innerHTML = CROSS;
-  el.append(icon, title, x);
+  el.append(icon, title, snd, x);
   el.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return;
     browser.tab('select', id);
@@ -84,6 +89,8 @@ function makeTab(id) {
     e.preventDefault();
     browser.tab('menu', id);
   });
+  snd.addEventListener('pointerdown', (e) => e.stopPropagation());
+  snd.addEventListener('click', (e) => { e.stopPropagation(); browser.tab('mute', id); });
   x.addEventListener('pointerdown', (e) => e.stopPropagation());
   x.addEventListener('click', (e) => { e.stopPropagation(); browser.tab('close', id); });
   return el;
@@ -123,12 +130,20 @@ function renderTabs(s) {
     el.classList.toggle('active', t.id === s.active);
     el.classList.toggle('lit', t.id === s.active || (t.pair != null && t.pair === s.active));
     el.classList.toggle('split', !!t.pair);
+    el.classList.toggle('pinned', !!t.pinned);
     el.classList.toggle('split-l', !!left);
     el.classList.toggle('split-r', !!t.pair && !left);
     el.dataset.pair = t.pair || '';
     el.querySelector('.title').textContent = t.title;
     el.title = t.title;
     setIcon(el, t);
+    if (el.dataset.sound !== (t.sound || '')) {
+      el.dataset.sound = t.sound || '';
+      el.classList.toggle('sound', !!t.sound);
+      const snd = el.querySelector('.snd');
+      snd.innerHTML = t.sound === 'muted' ? MUTED : t.sound ? SPEAKER : '';
+      snd.title = t.sound === 'muted' ? T.unmuteTab : T.muteTab;
+    }
     // 正在拖的时候先不按主程序的顺序排, 松手以后再说
     if (!drag?.moved && tablist.children[i] !== el) tablist.insertBefore(el, tablist.children[i] || null);
   });
@@ -141,14 +156,21 @@ function renderTabs(s) {
   layoutTabs();
 }
 
-// 标签一样宽, 最宽 220; 挤窄了换个样子 (见 toolbar.css 的 .narrow 和 .tiny)
+// 标签一样宽, 最宽 220; 挤窄了换个样子 (见 toolbar.css 的 .narrow 和 .tiny); 固定的标签只有图标那么宽
 const strip = document.querySelector('.strip');
+const PINNED_W = 40;
 function layoutTabs() {
   const cs = getComputedStyle(strip);
+  const pinned = [...tabEls.values()].filter((el) => el.classList.contains('pinned'));
   const room = strip.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight)
-    - newTabBtn.offsetWidth - 8;
-  const w = Math.max(28, Math.min(220, Math.floor(room / Math.max(1, tabEls.size))));
+    - newTabBtn.offsetWidth - 8 - pinned.length * PINNED_W;
+  const w = Math.max(28, Math.min(220, Math.floor(room / Math.max(1, tabEls.size - pinned.length))));
   for (const el of tabEls.values()) {
+    if (el.classList.contains('pinned')) {
+      el.style.width = PINNED_W + 'px';
+      el.classList.remove('narrow', 'tiny');
+      continue;
+    }
     el.style.width = w + 'px';
     el.classList.toggle('narrow', w < 90);
     el.classList.toggle('tiny', w < 64);
@@ -291,6 +313,8 @@ browser.onState((s) => {
   zoomBtn.textContent = `${s.zoom}%`;
   starBtn.hidden = !s.starable;
   siteBtn.hidden = !s.starable;
+  trBtn.hidden = !s.tr;
+  trBtn.classList.toggle('on', !!s.tr?.on);
   addr.style.paddingLeft = s.starable ? '36px' : '';
   starBtn.classList.toggle('on', !!s.starred);
   starBtn.title = s.starred ? T.editBookmark : T.bookmarkPage.replace('…', '');
@@ -298,6 +322,11 @@ browser.onState((s) => {
   renderBookmarks(s.bm);
   showUrl();
 });
+
+// ---- 地址栏右边的「翻译此页」 ----
+const trBtn = document.getElementById('tr');
+trBtn.title = T.translatePage;
+trBtn.addEventListener('click', () => browser.ui('tr', rectOf(trBtn)));
 
 // ---- 地址栏左边的「网站设置」: 拦不拦广告、记过的权限 ----
 const siteBtn = document.getElementById('site');
@@ -345,18 +374,20 @@ function renderBookmarks(list) {
     const el = document.createElement('button');
     el.className = 'bm';
     el.dataset.id = b.id;
+    if (b.folder) el.dataset.folder = '1';
     el.title = b.title;
     const icon = document.createElement('span');
     icon.className = 'icon';
     el.append(icon);
-    setIcon(el, { icon: b.icon });
+    if (b.folder) icon.innerHTML = FOLDER;
+    else setIcon(el, { icon: b.icon });
     const title = document.createElement('span');
     title.className = 'title';
     title.textContent = b.title;
     el.append(title);
     el.addEventListener('pointerdown', (e) => bmDown(e, el));
     el.addEventListener('auxclick', (e) => {
-      if (e.button === 1) browser.bm('open', b.id, 'tab');
+      if (e.button === 1 && !b.folder) browser.bm('open', b.id, 'tab');
     });
     el.addEventListener('contextmenu', (e) => {
       e.preventDefault();
@@ -417,7 +448,8 @@ function bmUp(e) {
     else bmJson = '';
     fitBookmarks();
   } else if (e.type === 'pointerup') {
-    browser.bm('open', id, e.metaKey || e.ctrlKey ? 'tab' : 'here');
+    if (d.el.dataset.folder) browser.bm('folder', id, rectOf(d.el)); // 文件夹: 下面列出里面的
+    else browser.bm('open', id, e.metaKey || e.ctrlKey ? 'tab' : 'here');
   }
 }
 bmlist.addEventListener('pointerup', bmUp);

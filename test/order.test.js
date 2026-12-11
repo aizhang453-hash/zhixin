@@ -24,3 +24,15 @@ test('拖完的新顺序', () => {
   assert.equal(reorder(t, [1, 2, 3, 9]), null); // 没有这个标签
   assert.equal(reorder(t, 'x'), null);
 });
+
+test('固定的标签都在最左边', () => {
+  const t = [{ id: 1, pinned: true }, { id: 2, pinned: true }, { id: 3 }, { id: 4 }];
+  assert.equal(safeIndex(t, 0), 2); // 普通的新标签不进固定的那一段
+  assert.equal(safeIndex(t, 1), 2);
+  assert.equal(safeIndex(t, 3), 3);
+  assert.equal(safeIndex(t, 99, true), 2); // 固定的放在那一段的最后
+  assert.equal(safeIndex(t, 1, true), 1);
+  assert.deepEqual(reorder(t, [2, 1, 4, 3]).map((x) => x.id), [2, 1, 4, 3]);
+  assert.equal(reorder(t, [1, 3, 2, 4]), null); // 固定的跑到普通的后面
+  assert.equal(reorder(t, [3, 1, 2, 4]), null);
+});

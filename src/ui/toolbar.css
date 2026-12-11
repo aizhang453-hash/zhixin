@@ -138,6 +138,19 @@ body.tab-drag .strip { -webkit-app-region: no-drag; } /* 拖标签时别变成�
   color: inherit;
 }
 .tab .x:hover { background: var(--hover); }
+/* 喇叭: 在出声、静音了才有 */
+.tab .snd {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  color: inherit;
+  display: none;
+  place-items: center;
+}
+.tab.sound .snd { display: grid; }
+.tab .snd:hover { background: var(--hover); }
+.tab .snd svg { width: 14px; height: 14px; stroke-width: 1.7; }
 .tab .x svg { width: 11px; height: 11px; stroke-width: 2.2; }
 /* 标签挤窄了: 先藏掉没选中的标签的叉; 再窄, 没选中的只留图标, 选中的只留叉 */
 .tab.narrow:not(.active) .x { display: none; }
@@ -147,6 +160,14 @@ body.tab-drag .strip { -webkit-app-region: no-drag; } /* 拖标签时别变成�
 .tab.tiny { justify-content: center; padding: 0; }
 .tab.tiny .title { display: none; }
 .tab.tiny.active .icon { display: none; }
+/* 固定的标签: 只有图标, 没有叉; 有声音时用喇叭代替图标 */
+.tab.pinned { justify-content: center; padding: 0; }
+.tab.pinned .title, .tab.pinned .x { display: none; }
+.tab.pinned.sound .icon { display: none; }
+/* 窄得只剩图标时, 有声音的标签用喇叭代替图标 (选中的照样只留叉) */
+.tab.tiny .snd { display: none; }
+.tab.tiny.sound:not(.active) .icon { display: none; }
+.tab.tiny.sound:not(.active) .snd { display: grid; }
 
 #newtab {
   flex: none;
@@ -271,6 +292,15 @@ body.resizing { cursor: col-resize; }
 #star svg { width: 16px; height: 16px; }
 #star.on { color: var(--accent); }
 #star.on svg { fill: currentColor; }
+#tr {
+  width: 26px;
+  height: 24px;
+  border-radius: 12px;
+  color: var(--dim);
+}
+#tr[hidden] { display: none; }
+#tr svg { width: 17px; height: 17px; stroke-width: 1.6; }
+#tr.on { color: var(--accent); }
 #zoom {
   height: 22px;
   width: auto;

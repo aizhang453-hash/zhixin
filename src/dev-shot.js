@@ -8,6 +8,7 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const os = require('node:os');
 
 module.exports = async function shoot(dir, ctx, f) {
   const { win } = ctx;
@@ -173,7 +174,12 @@ module.exports = async function shoot(dir, ctx, f) {
     const menuOf = (o) => f.pageMenu(ctx, cur, P(o));
     const labels = (o) => menuOf(o).map((i) => i.label || '—').join(' | ');
     const m = T.menu;
-    check('右键空白处', labels({}) === [T.back, T.fwd, T.reload, '—', T.print].join(' | '), labels({}));
+    {
+      // 英文网页右键空白处最后还有「翻译成…」
+      const base = [T.back, T.fwd, T.reload, '—', T.print].join(' | ');
+      const blank = labels({});
+      check('右键空白处', blank === base || blank.startsWith(base + ' | — | ' + T.translateTo.replace('%s', '')), blank);
+    }
     check('右键链接', labels({ linkURL: 'https://example.com/a' }) === [T.openLinkTab, T.openLinkPrivate, T.copyLink].join(' | '));
     check('右键图片', labels({ mediaType: 'image', srcURL: 'https://example.com/a.png' })
       === [T.openImageTab, T.saveImage, T.copyImage, T.copyImageLink].join(' | '));
@@ -392,6 +398,129 @@ module.exports = async function shoot(dir, ctx, f) {
     await bp.view.webContents.executeJavaScript(`document.getElementById('remove').click()`);
     await wait(600);
     check('删掉书签, 书签栏没了', !M.list().length && viewY() === 82 && !(await bar(`document.getElementById('star').classList.contains('on')`)));
+
+    // ---- 书签文件夹, 从 Chrome 导入 ----
+    {
+      const M = f.marks();
+      const before = M.list().length;
+      const fo = M.addFolder('新闻');
+      M.add('https://example.com/a', '甲', null, fo.id);
+      const sub = M.addFolder('国外', fo.id);
+      M.add('https://example.com/b', '乙', null, sub.id);
+      M.add('https://example.com/c', '丙');
+      f.bookmarksChanged();
+      await wait(400);
+      check('书签栏上有文件夹', await bar(`!!document.querySelector('#bmlist .bm[data-folder] svg')`));
+      await cap('k1-folder-bar.png');
+      // 点星星: 小框里能挑文件夹
+      f.go('example.org');
+      await settle();
+      await bar(`document.getElementById('star').click()`);
+      await wait(1000);
+      const bp = f.panels(ctx).bookmark;
+      const bjs = (js) => bp.view.webContents.executeJavaScript(js);
+      const opts = await bjs(`[...folder.options].map((o) => o.textContent.trim())`);
+      check('小框里列出文件夹', JSON.stringify(opts) === JSON.stringify([T.bookmarksBar, '新闻', '国外']), JSON.stringify(opts));
+      await cap('k2-bubble-folder.png');
+      await bjs(`folder.value = '${sub.id}'; folder.dispatchEvent(new Event('change')); document.getElementById('f').requestSubmit()`);
+      await wait(600);
+      const org = M.find('https://example.org/');
+      check('挑了文件夹, 书签放进去', org && org.parent === sub.id && !bp.shown);
+      // 书签管理页: 进文件夹、新建文件夹、拖进文件夹
+      f.commands.bookmarks(ctx);
+      await settle();
+      const mp = activeTabOf();
+      const mjs = (js) => mp.view.webContents.executeJavaScript(js);
+      await mjs(`[...document.querySelectorAll('.row')].find((r) => r.textContent.includes('新闻')).querySelector('.title').click()`);
+      await wait(400);
+      const rows = () => mjs(`[...document.querySelectorAll('.row .title')].map((e) => e.textContent).join('|')`);
+      check('管理页进文件夹, 上面有路径', (await rows()) === '甲|国外' && (await mjs(`document.getElementById('crumbs').textContent`)) === T.bookmarksBar + '›新闻',
+        (await rows()) + ' ' + (await mjs(`document.getElementById('crumbs').textContent`)));
+      await mjs(`document.getElementById('newfolder').click()`);
+      await wait(600);
+      await mjs(`(() => { const f = document.querySelector('form.edit'); f.querySelector('input').value = '读书'; f.requestSubmit(); })()`);
+      await wait(600);
+      check('新建文件夹、改名字', (await rows()) === '甲|国外|读书', await rows());
+      await cap('k3-manager-folder.png');
+      // 把「甲」拖到「读书」上
+      const box = (name) => mjs(`(() => { const r = [...document.querySelectorAll('.row')].find((x) => x.querySelector('.title')?.textContent === ${JSON.stringify(name)}).getBoundingClientRect();
+        return [Math.round(r.left + 200), Math.round(r.top + r.height / 2)]; })()`);
+      const from = await box('甲');
+      const to = await box('读书');
+      const wc = mp.view.webContents;
+      wc.sendInputEvent({ type: 'mouseDown', x: from[0], y: from[1], button: 'left', clickCount: 1 });
+      for (let i = 1; i <= 8; i++) {
+        wc.sendInputEvent({ type: 'mouseMove', x: from[0], y: Math.round(from[1] + ((to[1] - from[1]) * i) / 8), button: 'left' });
+        await wait(40);
+      }
+      wc.sendInputEvent({ type: 'mouseUp', x: to[0], y: to[1], button: 'left', clickCount: 1 });
+      await wait(600);
+      const du = M.list().find((b) => b.title === '读书');
+      check('拖到文件夹上: 放进去', M.find('https://example.com/a')?.parent === du?.id && (await rows()) === '国外|读书', await rows());
+      // 删有书签的文件夹会先问 (测试里直接从数据删)
+      f.closeTab(ctx, mp.id);
+      f.closed.pop();
+      M.remove(fo.id);
+      M.remove(M.find('https://example.com/c').id);
+      f.bookmarksChanged();
+      check('删文件夹连里面的一起删', M.list().length === before, M.list().length);
+
+      // 从 Chrome 导入: 假的 Chrome 资料夹和钥匙 (不碰真的)
+      const { DatabaseSync } = require('node:sqlite');
+      const chrome = require('./chrome.js');
+      const cdir = fs.mkdtempSync(path.join(os.tmpdir(), 'zhixin-fake-chrome-'));
+      fs.mkdirSync(path.join(cdir, 'Default'));
+      fs.writeFileSync(path.join(cdir, 'Local State'), JSON.stringify({ profile: { info_cache: { Default: { name: 'Person 1' } } } }));
+      fs.writeFileSync(path.join(cdir, 'Default', 'Bookmarks'), JSON.stringify({ roots: {
+        bookmark_bar: { children: [{ type: 'url', name: 'Chrome 的书签', url: 'https://example.com/chrome' }, { type: 'folder', name: '工作', children: [{ type: 'url', name: '工作的书签', url: 'https://example.com/work' }] }] },
+        other: { children: [{ type: 'url', name: '其他的', url: 'https://example.com/other' }] },
+      } }));
+      const secret = crypto.randomBytes(8).toString('hex');
+      const pass = crypto.randomBytes(6).toString('hex');
+      const user = 'u' + crypto.randomBytes(3).toString('hex');
+      const db = new DatabaseSync(path.join(cdir, 'Default', 'Login Data'));
+      db.exec('CREATE TABLE logins (origin_url TEXT, username_value TEXT, password_value BLOB, blacklisted_by_user INTEGER)');
+      db.prepare('INSERT INTO logins VALUES (?, ?, ?, ?)').run('https://login.example.com/signin', user, chrome.macEncrypt(pass, chrome.macKey(secret)), 0);
+      db.close();
+      const old = { ...f.chromeOpts };
+      f.chromeOpts.dir = cdir;
+      f.chromeOpts.getSecret = async () => secret;
+      f.commands.importChrome(ctx);
+      await settle();
+      const ip = activeTabOf();
+      const ijs = (js) => ip.view.webContents.executeJavaScript(js);
+      await wait(400);
+      check('导入页: 一个个人资料就不让选, 书签密码都勾着', urlOf(ip) === 'import.html' && (await ijs(`profile.hidden && bm.checked && pw.checked === ${process.platform === 'darwin'}`)));
+      await cap('k4-import.png');
+      await ijs(`document.getElementById('go').click()`);
+      for (let i = 0; i < 20 && !(await ijs(`msg.textContent.includes('${T.importDone.slice(0, 2)}')`)); i++) await wait(200);
+      const top = M.children().map((b) => b.title);
+      check('导入了书签: 书签栏上的照样、其他书签放进文件夹', top.includes('Chrome 的书签') && top.includes('工作') && top.includes(T.otherBookmarks)
+        && M.find('https://example.com/work')?.parent === M.children().find((b) => b.title === '工作')?.id, JSON.stringify(top));
+      if (process.platform === 'darwin') {
+        const got = f.pwds().forOrigin('https://login.example.com');
+        check('导入了密码', got.length === 1 && got[0].username === user && f.pwds().get(got[0].id).password === pass);
+      }
+      await cap('k5-imported.png');
+      await ijs(`document.getElementById('go').click()`);
+      await wait(800);
+      check('再导入一次不多一份', M.list().filter((b) => b.url === 'https://example.com/chrome').length === 1);
+      f.chromeOpts.getSecret = async () => { throw new Error('denied'); };
+      if (process.platform === 'darwin') {
+        await ijs(`bm.checked = false; document.getElementById('go').click()`);
+        await wait(800);
+        check('钥匙串不允许: 说一句', (await ijs('msg.textContent')) === T.importNoKey, await ijs('msg.textContent'));
+      }
+      Object.assign(f.chromeOpts, old);
+      f.closeTab(ctx, ip.id);
+      f.closed.pop();
+      for (const b of M.children().filter((x) => ['Chrome 的书签', '工作', T.otherBookmarks].includes(x.title))) M.remove(b.id);
+      for (const p of f.pwds().forOrigin('https://login.example.com')) f.pwds().remove(p.id);
+      f.bookmarksChanged();
+      fs.rmSync(cdir, { recursive: true, force: true });
+      f.selectTab(ctx, cur.id);
+      await wait(300);
+    }
 
     // ---- 地址栏提示 ----
     await bar(`addr.focus(); addr.value = 'exa'; addr.dispatchEvent(new Event('input'))`);
@@ -1174,6 +1303,167 @@ out.onclick = () => postMessage({ removeUserData: true }, location.origin);
       ses.protocol.unhandle('https');
       f.adblock.setCancelAlso(oldCancel);
       forms.close();
+    }
+
+    // ---- 网页翻译 (测试用假的翻译: 英文字前面加「译」) ----
+    {
+      const page = (title, body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${title}</title></head><body>${body}</body></html>`;
+      const site = http.createServer((req, res) => {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        if (req.url === '/two') return res.end(page('Two', '<p>Another page about the weather and the news.</p>'));
+        res.end(page('One', '<h1>Good morning</h1><p id="p">Click <a href="#x">here</a> to <b>download</b> the file.<img src="data:," alt=""></p>'
+          + '<ul><li>First item</li><li>Second item</li></ul><div id="mix">Some loose text<p>An inner paragraph with the words.</p></div><pre>code stays</pre>'
+          + '<div id="hid" style="display:none"><p>Hidden menu words</p></div>'));
+      });
+      await new Promise((r) => site.listen(0, '127.0.0.1', r));
+      const base = `http://127.0.0.1:${site.address().port}`;
+      f.addTab(ctx, base + '/');
+      const tt = activeTabOf();
+      await settle();
+      const tjs = (js) => tt.view.webContents.executeJavaScript(js);
+      for (let i = 0; i < 20 && !tt.tr?.lang; i++) await wait(150);
+      await wait(200);
+      check('认出网页是英语, 地址栏有翻译按钮', tt.tr?.lang === 'en' && (await bar(`!document.getElementById('tr').hidden`)), JSON.stringify(tt.tr));
+      const before = await tjs('document.body.innerHTML');
+      f.openTr(ctx, await bar(`(() => { const r = document.getElementById('tr').getBoundingClientRect(); return { right: r.right, bottom: r.bottom }; })()`));
+      await wait(800);
+      const tp = f.panels(ctx).translate;
+      const pjs = (js) => tp.view.webContents.executeJavaScript(js);
+      check('点翻译按钮: 小框写着从英语翻成中文', tp?.shown && (await pjs('from.value')) === 'en' && (await pjs('to.value')) === 'zh-Hans', await pjs('from.value + ">" + to.value'));
+      await cap('t1-translate-panel.png');
+      await pjs(`document.getElementById('go').click()`);
+      for (let i = 0; i < 30 && !(await tjs(`document.querySelector('h1').textContent.includes('译')`)); i++) await wait(150);
+      check('翻好了: 标题', (await tjs(`document.querySelector('h1').textContent`)) === '译Good 译morning');
+      check('链接、加粗留在原位, 链接还能点', (await tjs(`[document.querySelector('#p a').textContent, document.querySelector('#p a').getAttribute('href'), document.querySelector('#p b').textContent, document.querySelector('#p').firstChild.data, !!document.querySelector('#p img')].join('|')`)) === '译here|#x|译download|译Click |true',
+        await tjs(`document.querySelector('#p').innerHTML`));
+      check('跟段落混在一起的字也翻; 代码不翻', (await tjs(`document.querySelector('#mix').firstChild.data + '|' + document.querySelector('pre').textContent`)) === '译Some 译loose 译text|code stays');
+      check('地址栏的翻译按钮变蓝', await bar(`document.getElementById('tr').classList.contains('on')`));
+      await cap('t2-translated.png');
+      check('藏起来的先不翻', (await tjs(`document.querySelector('#hid p').textContent`)) === 'Hidden menu words');
+      await tjs(`document.getElementById('hid').style.display = 'block'`);
+      for (let i = 0; i < 20 && !(await tjs(`document.querySelector('#hid p').textContent.includes('译')`)); i++) await wait(150);
+      check('显示出来就翻', (await tjs(`document.querySelector('#hid p').textContent`)) === '译Hidden 译menu 译words');
+      await tjs(`document.getElementById('hid').setAttribute('style', 'display:none')`); // 跟原来一字不差, 后面要比
+      await tjs(`(() => { const p = document.createElement('p'); p.id = 'later'; p.textContent = 'Added later'; document.body.append(p); })()`);
+      for (let i = 0; i < 20 && !(await tjs(`document.getElementById('later').textContent.includes('译')`)); i++) await wait(150);
+      check('网页后来加的也翻', (await tjs(`document.getElementById('later').textContent`)) === '译Added 译later');
+      await tjs(`document.getElementById('later').remove()`);
+      await wait(200);
+      f.stopTr(ctx, tt);
+      await wait(400);
+      check('显示原文: 跟原来一模一样', (await tjs('document.body.innerHTML')) === before && !(await bar(`document.getElementById('tr').classList.contains('on')`)));
+      f.startTr(ctx, tt, 'en', 'zh-Hans');
+      for (let i = 0; i < 30 && !(await tjs(`document.querySelector('h1').textContent.includes('译')`)); i++) await wait(150);
+      f.go(base + '/two');
+      await settle();
+      for (let i = 0; i < 30 && !(await tjs(`document.body.textContent.includes('译')`)); i++) await wait(150);
+      check('翻过以后, 这个标签里的英语新网页接着翻', (await tjs(`document.querySelector('p').textContent`)).startsWith('译Another'));
+      f.stopTr(ctx, tt);
+      f.closeTab(ctx, tt.id);
+      f.closed.pop();
+      site.close();
+    }
+
+    // ---- 危险网站: 换成红色警告页; 返回、仍然访问 ----
+    {
+      const site = http.createServer((req, res) => {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.end('<title>骗子网站</title><p>假的</p>');
+      });
+      await new Promise((r) => site.listen(0, '127.0.0.1', r));
+      const bad = `http://127.0.0.1:${site.address().port}/login`;
+      f.danger.use({ phishing: ['127.0.0.1'] });
+      f.addTab(ctx, 'about:blank');
+      const dt = activeTabOf();
+      await settle();
+      f.go(bad);
+      await settle();
+      await wait(400);
+      const djs = (js) => dt.view.webContents.executeJavaScript(js);
+      check('打开名单上的网站: 换成警告页', urlOf(dt).startsWith('danger.html?') && (await djs(`document.getElementById('what').textContent`)) === T.dangerTitle
+        && (await djs(`document.getElementById('why').textContent`)) === T.dangerPhishing, urlOf(dt));
+      check('地址栏还是原来的网址', (await bar('addr.value')).includes('127.0.0.1'));
+      await cap('d1-danger.png');
+      await djs(`document.getElementById('back').click()`);
+      await settle();
+      check('点「返回」回到上一页', dt.view.webContents.getURL() === 'about:blank', dt.view.webContents.getURL());
+      f.go(bad);
+      await settle();
+      await wait(300);
+      await djs(`document.getElementById('go').click()`);
+      await settle();
+      check('点「仍然访问」打开原来的网站', dt.view.webContents.getURL() === bad && dt.view.webContents.getTitle() === '骗子网站', dt.view.webContents.getURL());
+      f.danger.use({});
+      f.closeTab(ctx, dt.id);
+      f.closed.pop();
+      site.close();
+    }
+
+    // ---- 固定标签 ----
+    {
+      const tabsBefore = ctx.tabs.length;
+      f.addTab(ctx, 'about:blank');
+      const pa = activeTabOf();
+      f.addTab(ctx, 'about:blank');
+      const pb = activeTabOf();
+      await settle();
+      f.pinTab(ctx, pb, true);
+      await wait(300);
+      check('固定: 挪到最左边', ctx.tabs[0] === pb && pb.pinned);
+      f.pinTab(ctx, pa, true);
+      await wait(300);
+      check('再固定一个: 排在第一个后面', ctx.tabs[0] === pb && ctx.tabs[1] === pa);
+      const pinW = await bar(`[...document.querySelectorAll('.tab.pinned')].map((e) => [e.offsetWidth, getComputedStyle(e.querySelector('.x')).display, getComputedStyle(e.querySelector('.title')).display])`);
+      check('固定的标签只有图标那么宽, 没有叉', pinW.length === 2 && pinW.every(([w, x, t]) => w === 40 && x === 'none' && t === 'none'), JSON.stringify(pinW));
+      f.selectTab(ctx, ctx.tabs[ctx.tabs.length - 1].id);
+      f.addTab(ctx, 'about:blank', { at: 0 });
+      check('新标签不会插进固定的那一段', ctx.tabs[0].pinned && ctx.tabs[1].pinned && ctx.tabs[2] === activeTabOf() && !activeTabOf().pinned);
+      f.closeTab(ctx, activeTabOf().id);
+      const saved = f.sessionData().windows[0].tabs;
+      check('记开着的标签: 记得哪些固定了', saved[0]?.pinned === true && saved[1]?.pinned === true && !saved[2]?.pinned);
+      f.splitTab(ctx, pb);
+      check('固定的标签不分屏', !pb.pair);
+      await cap('n1-pinned.png');
+      f.pinTab(ctx, pb, false);
+      await wait(300);
+      check('取消固定: 放回普通标签的最前面', ctx.tabs[0] === pa && ctx.tabs[1] === pb && !pb.pinned);
+      f.closeTab(ctx, pa.id);
+      await wait(200);
+      f.reopenClosed();
+      await settle();
+      check('关掉的固定标签找回来还是固定的', ctx.tabs[0].pinned === true);
+      f.closeTab(ctx, ctx.tabs[0].id);
+      f.closeTab(ctx, pb.id);
+      check('收拾干净', ctx.tabs.length === tabsBefore);
+    }
+
+    // ---- 有声音的标签: 喇叭, 点了静音 ----
+    {
+      const sndSite = http.createServer((req, res) => {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.end('<title>有声音</title><p>sound</p>');
+      });
+      await new Promise((r) => sndSite.listen(0, '127.0.0.1', r));
+      f.addTab(ctx, `http://127.0.0.1:${sndSite.address().port}/`);
+      await settle();
+      const st = activeTabOf();
+      // 测试时整个程序静音 (不能让人听到), 系统也就认不出在出声: 假装这个标签在出声
+      const swc = st.view.webContents;
+      swc.isCurrentlyAudible = () => !swc.isAudioMuted();
+      swc.emit('audio-state-changed', { audible: true });
+      const audible = swc.isCurrentlyAudible();
+      await wait(400);
+      const sndBtn = (js) => bar(`(() => { const b = document.querySelector('.tab[data-id="${st.id}"] .snd'); return ${js}; })()`);
+      check('出声的标签上有喇叭', audible && (await sndBtn('getComputedStyle(b).display !== "none" && b.title')) === T.muteTab, String(audible));
+      await sndBtn('(b.click(), 0)');
+      await wait(400);
+      check('点喇叭: 静音了, 变成打叉的喇叭', st.view.webContents.isAudioMuted() && (await sndBtn('b.title')) === T.unmuteTab);
+      await cap('m1-muted.png');
+      await sndBtn('(b.click(), 0)');
+      await wait(400);
+      check('再点: 取消静音', !st.view.webContents.isAudioMuted() && (await sndBtn('b.title')) === T.muteTab);
+      f.closeTab(ctx, st.id);
+      sndSite.close();
     }
 
     // ---- 别的程序里点的链接、双击的网页文件在知新里开; 网页崩溃、卡住 ----

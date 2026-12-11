@@ -1,0 +1,25 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'">
+<link rel="stylesheet" href="panel.css">
+</head>
+<body>
+<form class="bubble tr" id="f">
+  <h1 id="head"></h1>
+  <div class="langs">
+    <select id="from"></select>
+    <span class="arrow">→</span>
+    <select id="to"></select>
+  </div>
+  <div class="btns">
+    <span id="status"></span>
+    <button type="button" id="stop" class="plain" hidden></button>
+    <button type="submit" id="go" class="main"></button>
+  </div>
+</form>
+<script src="strings.js"></script>
+<script src="translate.js"></script>
+</body>
+</html>

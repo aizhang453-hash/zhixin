@@ -1,0 +1,25 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'">
+<title></title>
+<link rel="stylesheet" href="page.css">
+</head>
+<body class="list import">
+<main>
+  <header>
+    <h1 id="h"></h1>
+  </header>
+  <form id="f" hidden>
+    <select id="profile" hidden></select>
+    <label><input id="bm" type="checkbox" checked> <span id="bm-l"></span></label>
+    <label id="pw-row"><input id="pw" type="checkbox" checked> <span id="pw-l"></span></label>
+    <button id="go" type="submit" class="go"></button>
+  </form>
+  <p id="msg" hidden></p>
+</main>
+<script src="strings.js"></script>
+<script src="import.js"></script>
+</body>
+</html>

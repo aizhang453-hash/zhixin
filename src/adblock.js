@@ -15,6 +15,7 @@ const MAX_AGE = 3 * 24 * 3600 * 1000;
 let blocker = null;
 let pausedStore = null;
 let cancelAlso = null; // 测试用: 这些网址也挡掉
+let guard = null; // 危险网站: 给 true 就挡掉 (main.js 换成警告页)
 
 const hostOf = (url) => {
   try {
@@ -31,6 +32,7 @@ const pagePaused = (wc) => !!wc && !wc.isDestroyed() && isPaused(wc.getURL());
 function attach(session) {
   session.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (d, cb) => {
     if (cancelAlso && cancelAlso(d.url)) return cb({ cancel: true });
+    if (guard && (d.resourceType === 'mainFrame' || d.resourceType === 'subFrame') && guard(d)) return cb({ cancel: true });
     if (d.resourceType === 'mainFrame' && d.method === 'GET') {
       const clean = cleanUrl(d.url); // 网址里的跟踪尾巴, 还没发出去就去掉
       if (clean !== d.url) return cb({ redirectURL: clean });
@@ -87,6 +89,9 @@ module.exports = {
   },
   setCancelAlso(fn) {
     cancelAlso = fn;
+  },
+  setGuard(fn) {
+    guard = fn;
   },
   ready: () => !!blocker,
   isPaused,

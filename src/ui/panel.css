@@ -129,6 +129,21 @@ body.none #count { color: var(--bad); }
   user-select: text;
 }
 .bubble input:focus { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.bubble select {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: 32px;
+  margin-top: 10px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-size: 13px;
+}
+.bubble select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .bubble .btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
 .bubble .btns button {
   height: 30px;
@@ -138,6 +153,7 @@ body.none #count { color: var(--bad); }
   font-size: 13px;
 }
 .bubble .plain { border: 1px solid var(--line); }
+.bubble .btns button[hidden] { display: none; }
 .bubble .main { background: var(--accent); color: var(--bg); }
 .bubble .main:hover { background: var(--accent); filter: brightness(1.08); }
 
@@ -247,3 +263,10 @@ body.none #count { color: var(--bad); }
 .acct > div { min-width: 0; }
 .who { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dots { font-size: 12px; color: var(--muted); letter-spacing: 1px; }
+/* 网页翻译的小框 */
+.tr .langs { display: flex; align-items: center; gap: 8px; }
+.tr .langs select { flex: 1; min-width: 0; margin-top: 0; }
+.tr .arrow { flex: none; color: var(--muted); }
+.tr .btns { align-items: center; }
+.tr #status { flex: 1; min-width: 0; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bubble .main:disabled { opacity: 0.5; filter: none; }

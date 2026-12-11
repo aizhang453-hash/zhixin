@@ -49,6 +49,52 @@ test('书签: 加、改、删、挪', () => {
   assert.equal(b.bar, false);
 });
 
+test('书签文件夹: 放进去、挪出来、连里面一起删、不能放进自己里面', () => {
+  const b = createBookmarks(mem());
+  const a = b.add('https://a.com/', 'A');
+  const f = b.addFolder('新闻');
+  const g = b.addFolder('国外', f.id);
+  const n = b.add('https://n.com/', 'N', null, f.id);
+  const m = b.add('https://m.com/', 'M', null, g.id);
+  const z = b.add('https://z.com/', 'Z');
+  assert.deepEqual(b.children().map((x) => x.id), [a.id, f.id, z.id]);
+  assert.deepEqual(b.children(f.id).map((x) => x.id), [g.id, n.id]);
+  assert.deepEqual(b.path(m.id).map((x) => x.title), ['新闻', '国外']);
+  assert.deepEqual(b.folders().map((x) => [x.title, x.depth]), [['新闻', 0], ['国外', 1]]);
+  assert.equal(b.count(f.id), 2);
+  b.move(z.id, 0, f.id); // 拖进文件夹的最前面
+  assert.deepEqual(b.children(f.id).map((x) => x.id), [z.id, g.id, n.id]);
+  b.move(g.id, 1, null); // 拖回书签栏第二个
+  assert.deepEqual(b.children().map((x) => x.id), [a.id, g.id, f.id]);
+  b.move(f.id, 0, f.id); // 不能放进自己里面
+  b.edit(f.id, { parent: g.id });
+  b.edit(g.id, { parent: f.id }); // f 已经在 g 里面了, g 不能再放进 f
+  assert.equal(b.get(g.id).parent, undefined);
+  assert.equal(b.get(f.id).parent, g.id);
+  b.edit(f.id, { title: '  ', url: 'https://x.com/' }); // 文件夹名字不能空, 没有网址
+  assert.equal(b.get(f.id).title, '新闻');
+  assert.equal(b.get(f.id).url, undefined);
+  b.remove(g.id); // 连里面的 f、m、n、z 一起删
+  assert.deepEqual(b.list().map((x) => x.id), [a.id]);
+});
+
+test('书签: 从别的浏览器搬过来, 搬两次不多一份', () => {
+  const b = createBookmarks(mem());
+  b.add('https://a.com/', 'A');
+  const tree = [
+    { title: 'A', url: 'https://a.com/' },
+    { title: '工作', children: [{ title: 'W', url: 'https://w.com/' }, { title: '坏的', url: 'javascript:1' }, { title: '空的', children: [] }] },
+    { title: 'B', url: 'https://b.com/', icon: 'data:image/png;base64,AA' },
+  ];
+  assert.equal(b.merge(tree), 2); // A 已经有了, 坏的不收
+  assert.equal(b.merge(tree), 0);
+  const f = b.children().find((x) => x.folder);
+  assert.equal(f.title, '工作');
+  assert.deepEqual(b.children(f.id).map((x) => x.title), ['W', '空的']);
+  assert.equal(b.children().filter((x) => x.folder).length, 1);
+  assert.equal(b.find('https://b.com/').icon, 'data:image/png;base64,AA');
+});
+
 test('搜索建议: 读出建议, 坏的给空', () => {
   assert.deepEqual(parseSuggest('["国际象棋",["国际象棋规则","国际象棋在线"],[],{}]'), ['国际象棋规则', '国际象棋在线']);
   assert.deepEqual(parseSuggest('<html>'), []);
