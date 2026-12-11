@@ -2302,9 +2302,13 @@ app.whenReady().then(() => {
       run: async (_a, _b, items) => items.map((x) => fake(x.text, x.html)),
     };
   } else {
+    // Mozilla 放模型的服务器不给报 Chrome 的浏览器下载 (回 406), 所以下载走一个单独的通道: 报知新自己的名字,
+    // 只在内存里, 不带任何网站的登录信息
+    const trNet = session.fromPartition('zhixin-translate-download');
+    trNet.setUserAgent(`Zhixin/${app.getVersion()}`);
     translator = createTranslator({
       dir: path.join(ud, 'translate'),
-      fetch: (u) => net.fetch(u),
+      fetch: (u) => trNet.fetch(u),
       fork: (file) => utilityProcess.fork(file, [], { serviceName: 'Zhixin Translate' }),
       os: mac ? 'Darwin' : 'WINNT',
     });
