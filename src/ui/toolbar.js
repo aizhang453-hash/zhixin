@@ -9,6 +9,8 @@ const progress = document.getElementById('progress');
 if (browser.platform === 'darwin') document.body.classList.add('mac');
 const isPrivate = new URLSearchParams(location.search).get('private') === '1';
 document.body.classList.toggle('private', isPrivate);
+const isTor = new URLSearchParams(location.search).get('tor') === '1';
+document.body.classList.toggle('tor', isTor);
 
 const T = strings(navigator.language);
 document.documentElement.lang = navigator.language;
@@ -336,9 +338,13 @@ const fireBtn = document.getElementById('fire');
 fireBtn.title = T.fire;
 fireBtn.hidden = isPrivate; // 无痕窗口关了自己就清空, 不用这个
 fireBtn.addEventListener('click', () => browser.cmd('fire'));
+const menuBtn = document.getElementById('menu');
+menuBtn.title = T.appMenu;
+menuBtn.addEventListener('click', () => browser.ui('menu', rectOf(menuBtn)));
 const privateMark = document.getElementById('private-mark');
 privateMark.hidden = !isPrivate;
-privateMark.title = T.privateWin;
+privateMark.title = isTor ? T.torWin : T.privateWin;
+if (isTor) privateMark.querySelector('svg').innerHTML = '<path d="M12 3.5c-.5 1.5-2 2.5-2 2.5s3 .5 4-2.5"/><path d="M12 6c-4 1.5-6.5 5-6.5 8.5 0 3.2 3 5.5 6.5 5.5s6.5-2.3 6.5-5.5C18.5 11 16 7.5 12 6z"/><path d="M12 9c-2.4 1.6-4 4-4 6 0 2 2 3.5 4 3.5s4-1.5 4-3.5c0-2-1.6-4.4-4-6z"/><path d="M12 12c-1 1-2 2-2 3.3 0 1 1 1.7 2 1.7s2-.7 2-1.7C14 14 13 13 12 12z"/>';
 // 告诉主程序地址栏在哪 (权限询问的小框弹在它下面)
 const tellAddr = () => browser.ui('addr', rectOf(addr));
 window.addEventListener('resize', tellAddr);
@@ -493,6 +499,11 @@ backBtn.addEventListener('click', () => browser.cmd('back'));
 fwdBtn.addEventListener('click', () => browser.cmd('fwd'));
 reloadBtn.addEventListener('click', () => browser.cmd(state.loading ? 'stop' : 'reload'));
 homeBtn.addEventListener('click', () => browser.cmd('home'));
+// 温故 (无痕窗口没有)
+const wenguBtn = document.getElementById('wengu');
+wenguBtn.title = T.wengu;
+wenguBtn.hidden = isPrivate;
+wenguBtn.addEventListener('click', () => browser.cmd('wengu'));
 
 addr.addEventListener('focus', () => {
   justFocused = true;

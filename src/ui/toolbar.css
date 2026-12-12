@@ -281,6 +281,7 @@ body.resizing { cursor: col-resize; }
   color: var(--dim);
 }
 #site[hidden] { display: none; }
+#wengu[hidden] { display: none; }
 #site svg { width: 16px; height: 16px; }
 #star {
   width: 26px;
@@ -409,3 +410,12 @@ body.private {
   --line: #3a3a3e;
   --accent: #a78bfa;
 }
+/* Tor 窗口: 深紫色 */
+body.private.tor {
+  --strip: #1c1430;
+  --bg: #2a2040;
+  --field: #1c1430;
+  --line: #3d3256;
+  --accent: #c4a7ff;
+}
+body.tor #private-mark { color: var(--accent); }

@@ -1,5 +1,5 @@
 // 新标签页: 小乌龟、搜索框 (搜索 / 问 Duck.ai)、常用网站、最近拦了多少广告和跟踪器。
-// 搜索框跟地址栏一样, 像网址就打开, 不像就搜索; 切到 Duck.ai 就把打的字填进 Duck.ai 的输入框 (要自己点发送)。
+// 搜索框跟地址栏一样, 像网址就打开, 不像就搜索; 切到 Duck.ai 就打开 Duck.ai, 打的字自动发出去。
 const T = strings(navigator.language);
 document.documentElement.lang = navigator.language;
 document.title = T.newTab;
@@ -8,7 +8,7 @@ const $ = (id) => document.getElementById(id);
 
 const q = $('q');
 let mode = 'search';
-const AI = 'https://duck.ai/chat';
+let engine = 'ddg'; // 设置里选的搜索引擎 (主程序告诉的)
 $('mode-search').textContent = T.modeSearch;
 const setMode = (m) => {
   mode = m;
@@ -22,15 +22,15 @@ q.placeholder = T.search;
 $('f').addEventListener('submit', (e) => {
   e.preventDefault();
   if (mode === 'ai') {
-    const text = q.value.trim();
-    location.href = text ? `${AI}?q=${encodeURIComponent(text)}` : AI;
+    // 交给主程序: 打开 Duck.ai, 问题像 DuckDuckGo 浏览器那样直接交给它, 自动发出去
+    Z.ask('duckAi', q.value.trim());
     return;
   }
-  const url = toUrl(q.value);
+  const url = toUrl(q.value, engine);
   if (url) location.href = url;
 });
 
-// 打字时下面列出 DuckDuckGo 的搜索建议 (跟地址栏一样, 不列打开过的网页和书签); 上下键选, 回车打开。
+// 打字时下面列出搜索引擎给的搜索建议 (跟地址栏一样, 不列打开过的网页和书签); 上下键选, 回车打开。
 // 提示那一栏是主程序画的 (跟地址栏同一个), 这里只告诉它打了什么、框在哪。
 let fills = []; // 每一行选中时框里换成的字, 第一行是自己打的
 let sel = 0;
@@ -239,6 +239,8 @@ $('dlg-form').addEventListener('submit', async (e) => {
   }
 });
 
+$('wengu').textContent = T.wengu; // 温故 (无痕窗口没有)
+
 // 最近 7 天拦了多少 (无痕窗口不显示)
 const blockedEl = $('blocked');
 function showBlocked(n) {
@@ -256,12 +258,15 @@ if (Z) {
   });
   Z.ask('home').then((info) => {
     if (!info) return;
+    engine = info.engine || 'ddg';
     favs = info.favs || [];
     max = info.max || max;
     drawFavs();
     showBlocked(info.blocked);
+    $('wengu').hidden = !info.wengu;
   });
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) Z.ask('blocked').then(showBlocked);
   });
+  $('wengu').addEventListener('click', () => Z.ask('wengu'));
 }

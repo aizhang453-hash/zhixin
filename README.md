@@ -20,3 +20,6 @@
 - 自动拒绝 Cookie 弹窗: [@duckduckgo/autoconsent](https://github.com/duckduckgo/autoconsent) (MPL-2.0)
 - 网页翻译: Firefox 的翻译引擎 [bergamot-translator](https://github.com/browsermt/bergamot-translator) (MPL-2.0, `src/vendor/bergamot-translator.js` 来自 Firefox 源码), 翻译模型是 Mozilla 公开的 [Firefox 翻译模型](https://github.com/mozilla/firefox-translations-models), 第一次用时从 Mozilla 下载
 - 危险网站名单: [malware-filter](https://gitlab.com/malware-filter) 的 URLhaus 名单 (CC0 / MIT) 和钓鱼网站名单 (CC BY-SA 4.0, 来源 OpenPhish、PhishTank 等)
+- Tor 窗口: [Tor](https://www.torproject.org/) (Tor Expert Bundle, BSD 许可), 第一次开 Tor 窗口时从 Tor 官方的服务器下载 (核对过指纹)
+- 防指纹的做法照 [Brave](https://github.com/brave/brave-browser/wiki/Fingerprinting-Protections) 公开的说明 (掺杂音), 代码是自己写的
+- 温故: 打包时从旁边的 [温故](https://github.com/aizhang453-hash/wengu) 仓库复制网页文件 (`scripts/wengu.sh`)

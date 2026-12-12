@@ -28,18 +28,19 @@ module.exports = async function shoot(dir, ctx, f) {
     if (!ok) failed++;
     console.log(`  ${ok ? '对' : '错!'}  ${what} ${extra}`);
   };
-  const cap = async (name) => {
-    const addr = await bar('addr.value');
+  const cap = async (name, c = ctx) => { // c: 截哪个窗口 (默认第一个)
+    const addr = await c.win.webContents.executeJavaScript('addr.value');
     // 等工具栏、网页、开着的小框都画好 (测试窗口在后面时, 刚改了大小的小框要慢一点才画出来)
-    const shown = Object.values(ctx.panels).filter((p) => p.shown).map((p) => p.view.webContents);
-    await Promise.all([win.webContents, f.pageOf(ctx), ...shown].map((w) => painted(w).catch(() => {})));
-    const id = win.getMediaSourceId().split(':')[1];
+    const shown = Object.values(c.panels).filter((p) => p.shown).map((p) => p.view.webContents);
+    await Promise.all([c.win.webContents, f.pageOf(c), ...shown].map((w) => painted(w).catch(() => {})));
+    const id = c.win.getMediaSourceId().split(':')[1];
     try {
       execFileSync('screencapture', ['-x', '-o', `-l${id}`, path.join(dir, name)], { stdio: 'ignore' });
     } catch {
       // 屏幕锁着或睡着时系统截不了窗口, 就只截网页那一块
-      const img = await f.pageOf(ctx).capturePage();
+      const img = await f.pageOf(c).capturePage();
       fs.writeFileSync(path.join(dir, name.replace('.png', '-page.png')), img.toPNG());
+      fs.writeFileSync(path.join(dir, name.replace('.png', '-bar.png')), (await c.win.webContents.capturePage()).toPNG()); // 工具栏也截一张
     }
     console.log(`${name}  第 ${where()}/${ctx.tabs.length} 个  地址栏: ${addr}`);
     if (process.env.BROWSER_SHOT_QUICK === name) app.exit(0); // BROWSER_SHOT_QUICK=<截图名>: 截到这张就停 (只想跑前面一部分时用)
@@ -115,6 +116,295 @@ module.exports = async function shoot(dir, ctx, f) {
         console.log(`第 ${(i + 1) * 5} 秒:`, res);
         if (i % 2 === 1) await cap(`real-${i}.png`);
       }
+    } catch (e) {
+      console.error('测试出错', e);
+    }
+    app.quit();
+    return;
+  }
+
+  // ---- 温故 (装在知新里): 新标签页的入口和要复习几张、点进去、工具栏按钮、外面的链接开在平常的标签、
+  // 平常的网页打不开温故、地址栏去别的网页、一键删除不碰温故的卡片、无痕窗口没有温故 ----
+  // 用的是旁边温故仓库里真的文件, 存的东西在测试的资料夹里
+  async function wenguChecks() {
+    const { session, dialog } = require('electron');
+    const T = require('./ui/strings.js')(app.getLocale(), process.platform);
+    const wsite = http.createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><title>外面 ${req.url}</title><p>外面的网页`);
+    });
+    await new Promise((r) => wsite.listen(0, '127.0.0.1', r));
+    const wb = `http://127.0.0.1:${wsite.address().port}`;
+    const homeWc = () => f.pageOf(ctx);
+    const wses = f.wenguSes();
+    f.commands.newTab(ctx);
+    await settle();
+    const entry = () => homeWc().executeJavaScript(`(() => { const b = document.getElementById('wengu');
+      return { shown: !b.hidden && b.offsetHeight > 0, text: b.textContent }; })()`);
+    const e1 = await entry();
+    check('温故: 新标签页上有入口, 只写「温故」', e1.shown && e1.text === T.wengu, JSON.stringify(e1));
+    await cap('w1-wengu-home.png');
+    const nTabs = ctx.tabs.length;
+    const homeTab = activeTabOf();
+    await homeWc().executeJavaScript(`document.getElementById('wengu').click()`);
+    await settle();
+    let wt = activeTabOf();
+    const wwc = () => wt.view.webContents;
+    check('点了: 在这个标签里开温故 (标签数不变、位置不变)', wt !== homeTab && wt.wengu && ctx.tabs.length === nTabs
+      && wwc().getURL() === 'wengu://app/' && ctx.tabs.indexOf(wt) === nTabs - 1, wwc().getURL());
+    check('温故用单独的存储', wwc().session !== session.defaultSession && wwc().session === wses);
+    const fresh = await wwc().executeJavaScript('document.body.innerText');
+    check('温故首页 (还没卡片): 叫人连上网页版的仓库', fresh.includes('连上网页版用的仓库'), fresh.slice(0, 120).replace(/\n/g, ' '));
+    await cap('w0-wengu-empty.png');
+    // 放 30 张新卡片 (用温故自己的程序存), 再打开
+    await wwc().executeJavaScript(`Promise.all([import('/js/store.js'), import('/js/plan.js')]).then(([s, p]) => {
+      const cards = Array.from({ length: 30 }, (_, i) => s.makeCard('w' + i, 'd' + i));
+      const set = s.makeSet({ title: '测试单词', cards, plan: p.cleanPlan({ on: true, perDay: 12 }) });
+      localStorage.setItem(s.KEY, JSON.stringify(s.cleanData({ sets: [set] })));
+      return true; })`);
+    wwc().reload();
+    await settle();
+    const look = await wwc().executeJavaScript(`({ app: window.wenguApp && window.wenguApp.platform, logo: !!document.querySelector('.logo'),
+      zhixin: typeof window.zhixin, text: document.body.innerText })`);
+    check('温故的程序跑起来了、知道自己在知新里', look.app === 'zhixin' && look.logo && look.zhixin === 'undefined' && look.text.includes('测试单词'),
+      JSON.stringify(look).slice(0, 200));
+    const st = f.stateOf(ctx);
+    const tabInfo = st.tabs.find((x) => x.id === wt.id);
+    check('标签上: 温故、温故的图标; 地址栏空着、没有星星', tabInfo.title === '温故' && /^data:image\/svg/.test(tabInfo.icon || '') && st.url === '' && !st.starable
+      && (await bar('addr.value')) === '', JSON.stringify({ ...tabInfo, icon: (tabInfo.icon || '').slice(0, 30) }));
+    await cap('w2-wengu-app.png');
+    await wwc().executeJavaScript(`location.hash = '#/read'`);
+    await settle();
+    check('温故里换页: 还在这个标签、能后退', wwc().getURL() === 'wengu://app/#/read' && wwc().navigationHistory.canGoBack());
+    await cap('w3-wengu-read.png');
+
+    // 工具栏的温故按钮: 这个窗口里开着温故就换过去
+    f.commands.newTab(ctx);
+    await settle();
+    const n2 = ctx.tabs.length;
+    await bar(`document.getElementById('wengu').click()`);
+    await settle();
+    check('工具栏按钮: 换到开着的温故, 不多开', activeTabOf() === wt && ctx.tabs.length === n2);
+
+    // 温故里点外面的链接: 开在右边的平常标签; 温故还在
+    await wwc().executeJavaScript(`(() => { const a = document.createElement('a'); a.href = '${wb}/new'; a.target = '_blank'; document.body.append(a); a.click(); a.remove(); })()`);
+    await settle();
+    let nt = ctx.tabs[ctx.tabs.indexOf(wt) + 1];
+    check('温故里点外面的链接 (新窗口): 右边的平常标签', !!nt && !nt.wengu && nt.view.webContents.session === session.defaultSession
+      && nt.view.webContents.getURL() === wb + '/new' && wwc().getURL().startsWith('wengu://app/'));
+    await wwc().executeJavaScript(`(() => { const a = document.createElement('a'); a.href = '${wb}/same'; document.body.append(a); a.click(); a.remove(); })()`);
+    await settle();
+    nt = ctx.tabs[ctx.tabs.indexOf(wt) + 1];
+    check('温故里点外面的链接 (这一页): 也开成右边的平常标签, 温故不走', !!nt && !nt.wengu && nt.view.webContents.getURL() === wb + '/same'
+      && wwc().getURL().startsWith('wengu://app/'));
+
+    // 平常的网页打不开温故
+    const nwc = nt.view.webContents;
+    const before = ctx.tabs.length;
+    await nwc.executeJavaScript(`location.href = 'wengu://app/'; window.open('wengu://app/#/sync'); 1`).catch(() => {});
+    await settle();
+    check('平常的网页打不开温故', nwc.getURL() === wb + '/same' && ctx.tabs.length === before && ctx.tabs.filter((t) => t.wengu).length === 1);
+    const peek = await nwc.executeJavaScript(`fetch('wengu://app/index.html').then(() => '拿到了', () => '拿不到')`).catch(() => '拿不到');
+    check('平常的网页也读不到温故的文件', peek === '拿不到', peek);
+
+    // 在温故的标签里从地址栏去别的网页: 原地换成平常的标签, 温故能找回来
+    f.selectTab(ctx, wt.id);
+    const at = ctx.tabs.indexOf(wt);
+    f.go(wb + '/typed');
+    await settle();
+    const gone = activeTabOf();
+    check('温故里在地址栏打网址: 原地换成平常的标签', !gone.wengu && ctx.tabs.indexOf(gone) === at && gone.view.webContents.getURL() === wb + '/typed'
+      && !ctx.tabs.includes(wt));
+    f.reopenClosed();
+    await settle();
+    wt = activeTabOf();
+    check('找回关掉的标签: 温故回来了', wt.wengu && wwc().getURL().startsWith('wengu://app/'));
+    f.commands.home(ctx);
+    await settle();
+    check('温故里点首页按钮: 换成新标签页', !activeTabOf().wengu && urlOf(activeTabOf()) === 'home.html');
+    f.reopenClosed();
+    await settle();
+    wt = activeTabOf();
+
+    // 下次打开接着上次: 温故的标签也记着
+    const sd = f.sessionData();
+    check('记着开着的温故标签', JSON.stringify(sd).includes('wengu://app/'));
+
+    // 一键删除: 平常网页的东西都清掉, 温故的卡片还在
+    const realBox = dialog.showMessageBox;
+    dialog.showMessageBox = async () => ({ response: 0 });
+    await f.fire(ctx);
+    dialog.showMessageBox = realBox;
+    await settle();
+    f.commands.wengu(ctx);
+    await settle();
+    const after = await f.pageOf(ctx).executeJavaScript('document.body.innerText').catch(() => '');
+    check('一键删除: 温故的卡片还在', activeTabOf().wengu && after.includes('测试单词'));
+
+    // 无痕窗口: 没有温故 (工具栏按钮、新标签页的入口都没有)
+    f.openPrivate();
+    const pctx = [...f.windows.values()].find((c) => c.private);
+    await settle(pctx);
+    const pHas = await pctx.win.webContents.executeJavaScript(`document.getElementById('wengu').hidden`);
+    const pEntry = await f.pageOf(pctx).executeJavaScript(`document.getElementById('wengu').hidden`);
+    check('无痕窗口: 没有温故按钮和入口', pHas === true && pEntry === true);
+    pctx.win.close();
+    await wait(500);
+    wsite.close();
+  }
+
+  // 防指纹: 两个假网站读画布、声音、CPU 核数, 看是不是每个网站不一样、同一个网站读两次一样、图看不出变化
+  async function fpChecks(sitePort) {
+    const os = require('os');
+    const { session: S2 } = require('electron');
+    const FP_PAGE = '<!doctype html><meta charset="utf-8"><title>fp</title><h1>fp</h1>';
+    // 后台小程序里画一块颜色、读出来, 报回核数和像素 (跟网页里读的比)
+    const PIX = `const px = () => { const c = new OffscreenCanvas(100, 100); const x = c.getContext('2d'); x.fillStyle = 'rgb(10,20,30)'; x.fillRect(0, 0, 100, 100);
+      const d = x.getImageData(0, 0, 100, 100).data; let changed = 0, hash = 0;
+      for (let i = 0; i < d.length; i++) hash = (Math.imul(hash, 31) + d[i]) | 0;
+      for (let i = 0; i < d.length; i += 4) if (d[i] !== 10 || d[i + 1] !== 20 || d[i + 2] !== 30) changed++;
+      return { cores: navigator.hardwareConcurrency, changed, hash }; };`;
+    const WORKER_CODE = `${PIX} onmessage = () => postMessage(px());`;
+    const SHARED_CODE = `let n = 0; ${PIX} onconnect = (e) => { n++; const p = e.ports[0]; p.onmessage = () => p.postMessage({ n, ...px() }); };`;
+    const SW = `${PIX}
+      self.addEventListener('install', () => self.skipWaiting());
+      self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+      self.addEventListener('message', (e) => e.source.postMessage(px()));`;
+    const handle = (ses) => ses.protocol.handle('https', (req) => {
+      const u = new URL(req.url);
+      if (!/^fp-[ab]\.test$/.test(u.hostname)) return ses.fetch(req, { bypassCustomProtocolHandlers: true });
+      if (u.pathname === '/sw.js') return new Response(SW, { headers: { 'content-type': 'text/javascript' } });
+      return new Response(FP_PAGE, { headers: { 'content-type': 'text/html; charset=utf-8' } });
+    });
+    handle(S2.defaultSession);
+    const READ = `(async () => {
+      const hash = (s) => { let x = 0; for (let i = 0; i < s.length; i++) x = (Math.imul(x, 31) + s.charCodeAt(i)) | 0; return x; };
+      const c = document.createElement('canvas'); c.width = 200; c.height = 50;
+      const x = c.getContext('2d'); x.fillStyle = '#f60'; x.font = '16px sans-serif'; x.fillText('知新 Zhixin', 4, 30);
+      const url = hash(c.toDataURL());
+      const c2 = document.createElement('canvas'); c2.width = 100; c2.height = 100;
+      const x2 = c2.getContext('2d'); x2.fillStyle = 'rgb(10,20,30)'; x2.fillRect(0, 0, 100, 100);
+      const d = x2.getImageData(0, 0, 100, 100).data;
+      let changed = 0, maxDiff = 0;
+      for (let i = 0; i < d.length; i += 4) { const df = Math.max(Math.abs(d[i] - 10), Math.abs(d[i + 1] - 20), Math.abs(d[i + 2] - 30)); if (df) changed++; maxDiff = Math.max(maxDiff, df); }
+      const ac = new OfflineAudioContext(1, 4410, 44100); const o = ac.createOscillator(); o.type = 'triangle'; o.frequency.value = 1000;
+      o.connect(ac.destination); o.start(); const buf = await ac.startRendering();
+      const sumOf = (a) => { let s = 0; for (let i = 0; i < a.length; i++) s += Math.abs(a[i]); return s; };
+      const sum = sumOf(buf.getChannelData(0)); const sum2 = sumOf(buf.getChannelData(0));
+      let renderer = 'none';
+      try { const g = document.createElement('canvas').getContext('webgl'); const ext = g && g.getExtension('WEBGL_debug_renderer_info'); renderer = ext ? g.getParameter(ext.UNMASKED_RENDERER_WEBGL) : null; } catch {}
+      const f = HTMLCanvasElement.prototype.toDataURL;
+      // 网页里同样一块颜色的像素 (后台小程序里读的要跟这个一样)
+      ${PIX}
+      const page = px();
+      const ask = (w, port = w) => new Promise((res) => { const t = setTimeout(() => res('超时'), 5000); port.onmessage = (e) => { clearTimeout(t); res(e.data); }; port.postMessage(1); });
+      const workerCode = ${JSON.stringify(WORKER_CODE)};
+      const blobUrl = URL.createObjectURL(new Blob([workerCode], { type: 'text/javascript' }));
+      const blobW = await ask(new Worker(blobUrl));
+      const dataW = await ask(new Worker('data:text/javascript,' + encodeURIComponent(workerCode)));
+      // SharedWorker: 同一个网址开两次还是同一个 (没被弄坏)
+      const sharedCode = ${JSON.stringify(SHARED_CODE)};
+      const sUrl = URL.createObjectURL(new Blob([sharedCode], { type: 'text/javascript' }));
+      new SharedWorker(sUrl).port.start();
+      const s2 = new SharedWorker(sUrl);
+      const sharedW = await ask(null, s2.port);
+      let swW = '没有';
+      try {
+        const reg = await navigator.serviceWorker.register('/sw.js');
+        await navigator.serviceWorker.ready;
+        swW = await new Promise((res) => { const t = setTimeout(() => res('超时'), 5000);
+          navigator.serviceWorker.addEventListener('message', (e) => { clearTimeout(t); res(e.data); }, { once: true });
+          (reg.active || reg.waiting || reg.installing).postMessage(1); });
+        await reg.unregister();
+      } catch (e) { swW = '出错 ' + e.message; }
+      // 抢先拿小框里没换过的 toDataURL
+      const fr = document.createElement('iframe'); document.body.appendChild(fr);
+      const viaFrame = hash(fr.contentWindow.HTMLCanvasElement.prototype.toDataURL.call(c));
+      await new Promise((r) => setTimeout(r, 300)); // 过一会再拿一次: 不能换两遍 (翻两次等于没翻)
+      const viaFrame2 = hash(fr.contentWindow.HTMLCanvasElement.prototype.toDataURL.call(c));
+      const sd = document.createElement('iframe'); sd.srcdoc = '<p>x</p>'; document.body.appendChild(sd);
+      await new Promise((r) => { sd.onload = r; setTimeout(r, 2000); });
+      const viaSrcdoc = hash(sd.contentWindow.HTMLCanvasElement.prototype.toDataURL.call(c));
+      const ts = Function.prototype.toString;
+      const prints = ts.call(HTMLCanvasElement.prototype.toDataURL) + '|' + ts.call(ts) + '|' + ts.call(Object.getOwnPropertyDescriptor(Navigator.prototype, 'hardwareConcurrency').get);
+      fr.remove(); sd.remove();
+      return { url, changed, maxDiff, sum, sum2, cores: navigator.hardwareConcurrency, sw: screen.width, iw: innerWidth, renderer,
+        native: Function.prototype.toString.call(f).includes('[native code]') && f.name === 'toDataURL' && f.length === 0,
+        page, blobW, dataW, sharedW, swW, viaFrame, viaFrame2, viaSrcdoc, prints,
+        mmIw: matchMedia('(device-width: ' + innerWidth + 'px)').matches, mmReal: matchMedia('(device-width: __REALSW__px)').matches };
+    })()`;
+    const readOn = async (c, url) => {
+      const t = f.addTab(c, url);
+      await settle(c);
+      const r = await t.view.webContents.executeJavaScript(READ.replace('__REALSW__', String(realSw)), true);
+      f.closeTab(c, t.id);
+      f.closed.splice(-1);
+      return r;
+    };
+    const realSw = require('electron').screen.getPrimaryDisplay().size.width;
+    const a1 = await readOn(ctx, 'https://fp-a.test/');
+    const a2 = await readOn(ctx, 'https://fp-a.test/');
+    const b1 = await readOn(ctx, 'https://fp-b.test/');
+    const cores = os.cpus().length;
+    check('防指纹: 两个网站读到的画布、声音不一样', a1.url !== b1.url && a1.sum !== b1.sum, JSON.stringify([a1.url, b1.url, a1.sum, b1.sum]));
+    check('防指纹: 同一个网站读两次一样 (网站不会坏)', a1.url === a2.url && a1.sum === a2.sum && a1.sum === a1.sum2 && a1.changed === a2.changed);
+    check('防指纹: 图看不出来 (只有少数像素差 1)', a1.maxDiff === 1 && a1.changed > 50 && a1.changed < 1000, `${a1.changed} 个像素`);
+    check('防指纹: CPU 核数报 2 到真的之间, 换掉的函数看着还是原来的', a1.cores >= 2 && a1.cores <= cores && a1.native, `${a1.cores} / ${cores}`);
+    const same = (w) => w && w.hash === a1.page.hash && w.cores === a1.cores && w.changed > 50;
+    check('防指纹: 网页临时开的后台小程序 (blob、data) 里也掺, 跟网页一样', a1.page.changed > 50 && same(a1.blobW) && same(a1.dataW), JSON.stringify([a1.page, a1.blobW, a1.dataW]));
+    check('防指纹: SharedWorker 也掺, 同一个网址开两次还是同一个', same(a1.sharedW) && a1.sharedW.n === 2, JSON.stringify(a1.sharedW));
+    check('防指纹: service worker 里也掺, 跟网页一样', same(a1.swW), JSON.stringify(a1.swW));
+    check('防指纹: 从空白小框里抢先拿原来的 toDataURL 也是掺过的 (不会换两遍)', a1.viaFrame === a1.url && a1.viaFrame2 === a1.url && a1.viaSrcdoc === a1.url,
+      JSON.stringify([a1.viaFrame, a1.viaFrame2, a1.viaSrcdoc, a1.url]));
+    check('防指纹: 换掉的功能打印出来跟原来一模一样', a1.prints === 'function toDataURL() { [native code] }|function toString() { [native code] }|function get hardwareConcurrency() { [native code] }', a1.prints);
+    // 网站设置里关了拦截: 这个网站不掺
+    f.adblock.setPaused('https://fp-a.test/', true);
+    const raw = await readOn(ctx, 'https://fp-a.test/');
+    f.adblock.setPaused('https://fp-a.test/', false);
+    check('防指纹: 网站设置里关了拦截的网站不掺', raw.changed === 0 && raw.url !== a1.url && raw.cores === cores
+      && raw.blobW.changed === 0 && raw.swW.changed === 0, JSON.stringify(raw));
+    // Tor 窗口: 最严那档
+    const tlog = path.join(os.tmpdir(), `zhixin-fake-tor-fp-${process.pid}.log`);
+    fs.writeFileSync(tlog, '');
+    f.setTorTest((port) => [process.execPath, [path.join(__dirname, '..', 'test', 'fake-tor.js'), String(port), String(sitePort), tlog, 'ok'],
+      { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }]);
+    await f.openTor(null, { newWindow: true });
+    const tc = [...f.windows.values()].find((c) => c.tor);
+    for (let i = 0; i < 40 && f.tor().state().status !== 'ready'; i++) await wait(150);
+    await settle(tc);
+    handle(f.torSes());
+    const t1 = await readOn(tc, 'https://fp-a.test/');
+    check('防指纹: Tor 窗口最严 (核数 2、不给显卡名字、屏幕报成窗口大小), 跟平常窗口读到的也不一样',
+      t1.cores === 2 && t1.renderer === null && t1.sw === t1.iw && t1.url !== a1.url && t1.maxDiff === 1, JSON.stringify(t1));
+    check('防指纹: Tor 窗口里后台小程序也是最严那档, 问屏幕多宽 (matchMedia) 也报窗口大小',
+      t1.blobW.cores === 2 && t1.swW.cores === 2 && t1.mmIw === true && (realSw === t1.iw || t1.mmReal === false), JSON.stringify([t1.blobW, t1.swW, t1.mmIw, t1.mmReal, realSw]));
+    tc.win.close();
+    await wait(800);
+    f.setTorTest(() => { throw new Error('测试时不跑真的 tor'); });
+    fs.rmSync(tlog, { force: true });
+    S2.defaultSession.protocol.unhandle('https');
+    for (const x of f.hist().list({ q: 'fp-', limit: 50 }).items) f.hist().remove(x.id);
+    await settle();
+  }
+
+  // BROWSER_SHOT_FP=1: 只跑防指纹这一段
+  if (process.env.BROWSER_SHOT_FP) {
+    try {
+      await settle();
+      await fpChecks(1);
+      console.log(failed ? `有 ${failed} 处不对` : '全部对');
+    } catch (e) {
+      console.error('测试出错', e);
+    }
+    app.quit();
+    return;
+  }
+  // BROWSER_SHOT_WENGU=1: 只跑温故这一段
+  if (process.env.BROWSER_SHOT_WENGU) {
+    try {
+      await settle();
+      await wenguChecks();
+      console.log(failed ? `有 ${failed} 处不对` : '全部对');
     } catch (e) {
       console.error('测试出错', e);
     }
@@ -232,6 +522,27 @@ module.exports = async function shoot(dir, ctx, f) {
     return;
   }
 
+  // BROWSER_SHOT_DUCKAI=1: 打开真的 duck.ai, 看它认不认知新、来不来拿问题 (不点它的同意条款, 也就发不出去)
+  if (process.env.BROWSER_SHOT_DUCKAI) {
+    try {
+      win.showInactive();
+      const t = f.openDuckAi(ctx, f.activeTab(ctx), f.duckQuery('你好'));
+      await settle();
+      for (let i = 1; i <= 3; i++) {
+        await wait(4000);
+        console.log(`${i * 4} 秒: duck.ai 问过`, JSON.stringify(f.duckAsked), '问题还在:', !!t.duckPrompt,
+          '有 navigator.duckduckgo:', await t.view.webContents.executeJavaScript('JSON.stringify([!!navigator.duckduckgo, navigator.duckduckgo && navigator.duckduckgo.platform])'));
+      }
+      console.log('网页上的字:', (await t.view.webContents.executeJavaScript('document.body.innerText')).replace(/\s+/g, ' ').slice(0, 600));
+      console.log('输入框里:', await t.view.webContents.executeJavaScript(`JSON.stringify([...document.querySelectorAll('textarea')].map((x) => x.value))`));
+      await cap('duckai-real.png');
+    } catch (e) {
+      console.error('测试出错', e);
+    }
+    app.quit();
+    return;
+  }
+
   try {
     nativeTheme.themeSource = 'light'; // 前面的截图都用浅色, 后面专门截一张深色的
     win.showInactive();
@@ -301,27 +612,50 @@ module.exports = async function shoot(dir, ctx, f) {
     const T = require('./ui/strings.js')(app.getLocale(), process.platform);
     const cur = activeTabOf();
     const P = (o) => ({
-      x: 10, y: 10, linkURL: '', srcURL: '', mediaType: 'none', isEditable: false, selectionText: '',
-      misspelledWord: '', dictionarySuggestions: [], frame: null,
-      editFlags: { canCut: true, canCopy: true, canPaste: true, canSelectAll: true }, ...o,
+      x: 10, y: 10, linkURL: '', linkText: '', srcURL: '', mediaType: 'none', mediaFlags: {}, isEditable: false, selectionText: '',
+      misspelledWord: '', dictionarySuggestions: [], frame: null, inputFieldType: 'none',
+      editFlags: { canUndo: false, canRedo: false, canCut: true, canCopy: true, canPaste: true, canDelete: true, canSelectAll: true }, ...o,
     });
     const menuOf = (o) => f.pageMenu(ctx, cur, P(o));
     const labels = (o) => menuOf(o).map((i) => i.label || '—').join(' | ');
     const m = T.menu;
+    const MAC = process.platform === 'darwin';
+    const J = (...a) => a.flat().join(' | ');
+    const tail = ['—', T.blockEl, T.inspect]; // 网页上最下面都有「拦截这个东西」「检查」
     {
-      // 英文网页右键空白处最后还有「翻译成…」
-      const base = [T.back, T.fwd, T.reload, '—', T.print].join(' | ');
+      // 英文网页右键空白处还有「翻译成…」
+      const base = J(T.back, T.fwd, T.reload, '—', T.bookmarkPage, T.savePage, T.print, MAC ? [T.share] : []);
       const blank = labels({});
-      check('右键空白处', blank === base || blank.startsWith(base + ' | — | ' + T.translateTo.replace('%s', '')), blank);
+      check('右键空白处', blank === J(base, tail) || (blank.startsWith(base + ' | — | ' + T.translateTo.replace('%s', '')) && blank.endsWith(J(tail))), blank);
     }
-    check('右键链接', labels({ linkURL: 'https://example.com/a' }) === [T.openLinkTab, T.openLinkPrivate, T.copyLink].join(' | '));
+    check('右键链接', labels({ linkURL: 'https://example.com/a', linkText: '例子' })
+      === J(T.openLinkTab, T.openLinkWindow, T.openLinkPrivate, T.openLinkTor, T.openLinkSplit, '—', T.saveLink, T.copyLink, T.copyLinkText, T.bookmarkLink, tail),
+      labels({ linkURL: 'https://example.com/a', linkText: '例子' }));
+    check('右键邮箱链接', labels({ linkURL: 'mailto:a@example.com?subject=x' }) === J(T.copyEmail, tail));
     check('右键图片', labels({ mediaType: 'image', srcURL: 'https://example.com/a.png' })
-      === [T.openImageTab, T.saveImage, T.copyImage, T.copyImageLink].join(' | '));
-    check('右键选中的字', labels({ selectionText: '  国际象棋\n规则 ' }) === [m.copy, T.searchFor.replace('%s', '国际象棋 规则')].join(' | '),
-      labels({ selectionText: '  国际象棋\n规则 ' }));
-    const edit = menuOf({ isEditable: true, editFlags: { canCut: false, canCopy: false, canPaste: true, canSelectAll: true } });
-    check('右键输入框', edit.map((i) => i.label).join(' | ') === [m.cut, m.copy, m.paste, m.selectAll].join(' | ')
-      && edit.map((i) => i.enabled).join() === 'false,false,true,true');
+      === J(T.openImageTab, T.saveImage, T.copyImage, T.copyImageLink, tail));
+    const vf = { isPaused: true, isMuted: false, hasAudio: true, canLoop: true, isLooping: false, canToggleControls: true, isControlsVisible: false, canShowPictureInPicture: true, canSave: true };
+    check('右键视频', labels({ mediaType: 'video', srcURL: 'https://example.com/v.mp4', mediaFlags: vf })
+      === J(T.play, T.mediaMute, T.loop, T.showControls, T.pip, '—', T.openVideoTab, T.saveVideo, T.copyVideoLink, tail),
+      labels({ mediaType: 'video', srcURL: 'https://example.com/v.mp4', mediaFlags: vf }));
+    const sel = labels({ selectionText: '  国际象棋\n规则 ' });
+    check('右键选中的字', sel === J(m.copy, T.copyHighlight, '—', T.searchFor.replace('%e', 'DuckDuckGo').replace('%s', '国际象棋 规则'),
+      MAC ? [T.lookUp.replace('%s', '国际象棋 规则')] : [], T.duckSummarize, MAC ? ['—', T.speech] : [], tail), sel);
+    {
+      const cb = require('electron').clipboard;
+      const realW = cb.writeText;
+      let hl = null;
+      cb.writeText = (t) => { hl = t; }; // 不碰真的剪贴板
+      if (cb.writeText !== realW) menuOf({ selectionText: '国际象棋 规则' }).find((i) => i.label === T.copyHighlight).click();
+      cb.writeText = realW;
+      check('拷贝指向高亮内容的链接', hl === 'https://example.org/#:~:text=' + encodeURIComponent('国际象棋 规则'), String(hl));
+    }
+    const edit = menuOf({ isEditable: true, editFlags: { canUndo: false, canRedo: false, canCut: false, canCopy: false, canPaste: true, canDelete: false, canSelectAll: true } });
+    const editWant = J(m.undo, m.redo, '—', m.cut, m.copy, m.paste, T.pasteMatch, T.del, m.selectAll,
+      app.isEmojiPanelSupported() || MAC ? '—' : [], app.isEmojiPanelSupported() ? [T.emoji] : [], MAC ? [T.speech] : [], tail);
+    check('右键输入框', edit.map((i) => i.label || '—').join(' | ') === editWant
+      && edit.filter((i) => i.label && 'enabled' in i).map((i) => i.enabled).join() === 'false,false,false,false,true,true,false,true', edit.map((i) => i.label || '—').join(' | '));
+    check('右键拼错的字: 改法和加进词典', labels({ isEditable: true, misspelledWord: 'teh', dictionarySuggestions: ['the', 'ten'] }).startsWith(J('the', 'ten', T.addToDict, '—', m.undo)));
     const n0 = ctx.tabs.length;
     menuOf({ linkURL: 'https://example.com/' })[0].click();
     await settle();
@@ -329,6 +663,200 @@ module.exports = async function shoot(dir, ctx, f) {
     check('在新标签页中打开链接: 开在右边、不跳过去', ctx.tabs.length === n0 + 1 && urlOf(opened) === 'https://example.com/' && ctx.active === cur.id);
     f.closeTab(ctx, opened.id);
     f.closed.pop(); // 这个是测试开的, 别留在找回列表里
+    // 在分屏中打开链接: 右边并排开; 再点一次开在另一边, 不再开新的
+    menuOf({ linkURL: 'https://example.com/s1' }).find((i) => i.label === T.openLinkSplit).click();
+    await settle();
+    const spl = ctx.tabs.find((t) => t.id === cur.pair);
+    check('在分屏中打开链接', !!spl && urlOf(spl) === 'https://example.com/s1' && ctx.active === spl.id && ctx.tabs.length === n0 + 1, spl && urlOf(spl));
+    f.pageMenu(ctx, spl, P({ linkURL: 'https://example.com/s2' })).find((i) => i.label === T.openLinkSplit).click();
+    await settle();
+    check('分屏里再在分屏中打开: 开在另一边', urlOf(cur) === 'https://example.com/s2' && ctx.tabs.length === n0 + 1 && ctx.active === cur.id, urlOf(cur));
+    f.closeTab(ctx, spl.id);
+    f.closed.pop();
+    f.commands.back(ctx);
+    await settle();
+    // 右键视频: 真的改到网页里的视频
+    {
+      const vt = f.addTab(ctx, 'data:text/html,<video src="https://example.com/v.mp4"></video>');
+      await settle();
+      const vwc = vt.view.webContents;
+      f.mediaAction(vwc, P({ mediaType: 'video', srcURL: 'https://example.com/v.mp4' }), 'el.loop = !el.loop;');
+      f.mediaAction(vwc, P({ mediaType: 'video', srcURL: 'https://example.com/v.mp4' }), 'el.controls = !el.controls;');
+      await wait(300);
+      check('右键视频: 循环播放、显示控件', await vwc.executeJavaScript(`document.querySelector('video').loop && document.querySelector('video').controls`));
+      f.closeTab(ctx, vt.id);
+      f.closed.pop();
+    }
+
+    // ---- 标签右键: 复制标签页、关闭其他、关闭右侧 ----
+    {
+      const k = ctx.tabs.length;
+      f.duplicateTab(ctx, cur);
+      await settle();
+      const dup = ctx.tabs[ctx.tabs.indexOf(cur) + 1];
+      const hl = (t) => t.view.webContents.navigationHistory.length();
+      for (let i = 0; i < 30 && hl(dup) !== hl(cur); i++) await wait(100);
+      check('复制标签页: 右边一个一样的, 带着后退记录', ctx.tabs.length === k + 1 && urlOf(dup) === urlOf(cur) && hl(dup) === hl(cur)
+        && dup.view.webContents.navigationHistory.getActiveIndex() === cur.view.webContents.navigationHistory.getActiveIndex(), `${urlOf(dup)} ${hl(dup)}/${hl(cur)}`);
+      const extra = f.addTab(ctx, 'https://example.com/r');
+      await settle();
+      f.closeMany(ctx, dup, ctx.tabs.slice(ctx.tabs.indexOf(dup) + 1).filter((t) => !t.pinned));
+      check('关闭右侧标签页', !ctx.tabs.includes(extra) && ctx.tabs.includes(dup) && ctx.active === dup.id);
+      f.closeTab(ctx, dup.id);
+      f.closed.splice(-2);
+      f.selectTab(ctx, cur.id);
+      await settle();
+    }
+
+    // ---- ☰ 菜单 ----
+    {
+      check('工具栏最右边有 ☰ 按钮', await ctx.win.webContents.executeJavaScript(`!document.getElementById('menu').hidden && document.getElementById('menu').title === ${JSON.stringify(T.appMenu)}`));
+      const mi = f.mainMenuItems(ctx, { right: 1190, bottom: 80 });
+      const got = mi.map((i) => i.label || '—').filter((l) => l !== T.translatePage && l !== T.setDefault).join(' | ');
+      const want = J(T.newTab, m.newWindow, T.newPrivate, T.newTor, '—', T.zoom, '—', T.wengu, T.duckAi, '—', T.bookmarks, T.history, T.downloads, T.passwords, T.duckMail, T.fireproof,
+        '—', T.find, MAC ? [T.share] : [], T.print, T.savePage, '—', T.moreTools, '—', T.settingsMenu, MAC ? [] : ['—', m.quit.trim()]);
+      check('☰ 菜单: 一项一项', got === want, got);
+      const sub = (l) => mi.find((i) => i.label === l).submenu.map((i) => i.label || '—').join(' | ');
+      check('☰ 菜单: 缩放、书签、历史记录、Duck 邮箱', sub(T.zoom) === J(T.zoomIn, T.zoomOut, T.actualSize, '—', m.fullScreen)
+        && sub(T.bookmarks).startsWith(J(T.bookmarkPage, T.bookmarkManager, T.showBookmarksBar, T.importChrome))
+        && sub(T.history) === J(T.showHistory, T.reopenTab, '—', T.fire + '…')
+        && sub(T.duckMail) === J(T.duckTurnOn), `${sub(T.zoom)} / ${sub(T.bookmarks)} / ${sub(T.history)} / ${sub(T.duckMail)}`);
+      const k = ctx.tabs.length;
+      mi[0].click();
+      await settle();
+      check('☰ 菜单: 新标签页', ctx.tabs.length === k + 1 && urlOf(activeTabOf()).endsWith('home.html'));
+      f.closeTab(ctx, ctx.active);
+      f.selectTab(ctx, cur.id);
+      await settle();
+      if (!f.dl.items().length) {
+        mi.find((i) => i.label === T.downloads).click();
+        await wait(800);
+        const dp = f.panels(ctx).downloads;
+        check('☰ 菜单: 还没下载过时, 下载列表写「没有下载内容」', !!dp?.shown && (await dp.view.webContents.executeJavaScript(`document.body.innerText.trim()`)) === T.noDownloads);
+        await cap('menu-downloads-empty.png');
+        f.toggleDownloads(ctx);
+        await wait(300);
+      }
+      const pm = f.mainMenuItems({ ...ctx, private: true }, null).map((i) => i.label);
+      check('☰ 菜单: 无痕窗口没有温故、Duck 邮箱', !pm.includes(T.wengu) && !pm.includes(T.duckMail));
+    }
+
+    // ---- 拦截这个东西: 右键挑一块, 记成这个网站的规则, 以后打开也藏着; 网站设置里恢复 (假的网页, 不上网) ----
+    {
+      const ses = cur.view.webContents.session;
+      const PAGE = `<!doctype html><meta charset="utf-8"><title>el</title><body style="margin:0;font:16px sans-serif">
+        <div id="ad-box" style="padding:20px;background:#fe9"><p class="x" style="margin:0;height:60px">广告</p></div>
+        <div class="keep" style="height:80px">留着</div><a id="go" href="https://elblock.test/other">链接</a></body>`;
+      ses.protocol.handle('https', (req) => (new URL(req.url).hostname === 'elblock.test'
+        ? new Response(PAGE, { headers: { 'content-type': 'text/html; charset=utf-8' } })
+        : require('electron').net.fetch(req, { bypassCustomProtocolHandlers: true })));
+      const EB = f.elb();
+      const et = f.addTab(ctx, 'https://elblock.test/');
+      await settle();
+      const ewc = et.view.webContents;
+      const ejs = (c) => ewc.executeJavaScript(c);
+      check('右键网页: 有「拦截这个东西…」, 在「检查」上面', JSON.stringify(menuOf({}).slice(-2).map((i) => i.label)) === JSON.stringify([T.blockEl, T.inspect]));
+      const at = await ejs(`(() => { const r = document.querySelector('.x').getBoundingClientRect(); return { x: r.left + 10, y: r.top + 10 }; })()`);
+      const key = async (k) => { ewc.sendInputEvent({ type: 'keyDown', keyCode: k }); ewc.sendInputEvent({ type: 'keyUp', keyCode: k }); await wait(150); };
+      let picking = f.pickElement(ctx, et, at);
+      await wait(400);
+      check('挑的时候: 网页上盖了一层 (选中的框和下面一排按钮)', await ejs(`document.documentElement.lastElementChild.style.zIndex === '2147483647'`));
+      await cap('elblock-pick.png');
+      await key('Up'); // 大一点: 选外面那层
+      await cap('elblock-bigger.png');
+      await key('Enter');
+      const got = await picking;
+      check('挑好了: 记成这个网站的一条规则', got === '#ad-box' && JSON.stringify(EB.list('https://elblock.test/x')) === '["#ad-box"]', got);
+      await wait(200);
+      const vis = () => ejs(`[getComputedStyle(document.getElementById('ad-box')).display, getComputedStyle(document.querySelector('.keep')).display, !!document.documentElement.lastElementChild.shadowRoot || document.documentElement.lastElementChild.style.zIndex === '2147483647']`);
+      let v = await vis();
+      check('拦掉的藏起来了, 别的照旧, 盖的那层撤了', v[0] === 'none' && v[1] === 'block' && v[2] === false, JSON.stringify(v));
+      ewc.reload();
+      await settle();
+      v = await vis();
+      check('重新打开这个网站: 还藏着', v[0] === 'none' && v[1] === 'block', JSON.stringify(v));
+      f.selectTab(ctx, et.id);
+      await settle();
+      check('网站设置里写着拦了几个', f.siteInfo(ctx)?.blocked === 1);
+      // Esc: 不挑了, 什么都不记
+      picking = f.pickElement(ctx, et, { x: 20, y: 130 });
+      await wait(400);
+      await key('Escape');
+      check('按 Esc 不挑了', (await picking) === null && EB.list('https://elblock.test/').length === 1);
+      // 挑的时候点链接不会打开, 只是换选那一块
+      picking = f.pickElement(ctx, et, at);
+      await wait(400);
+      const r2 = await ejs(`(() => { const r = document.getElementById('go').getBoundingClientRect(); return { x: r.left + 5, y: r.top + 5 }; })()`);
+      ewc.sendInputEvent({ type: 'mouseDown', x: Math.round(r2.x), y: Math.round(r2.y), button: 'left', clickCount: 1 });
+      ewc.sendInputEvent({ type: 'mouseUp', x: Math.round(r2.x), y: Math.round(r2.y), button: 'left', clickCount: 1 });
+      await wait(400);
+      await key('Enter');
+      const got2 = await picking;
+      check('挑的时候点链接: 不打开, 选中的是链接', ewc.getURL() === 'https://elblock.test/' && got2 === '#go', `${ewc.getURL()} ${got2}`);
+      f.unblockEls(ewc.getURL());
+      await wait(200);
+      v = await vis();
+      check('网站设置里点「恢复」: 不用重新加载就都回来了, 规则清了', v[0] === 'block' && EB.list('https://elblock.test/').length === 0
+        && (await ejs(`getComputedStyle(document.getElementById('go')).display`)) !== 'none', JSON.stringify(v));
+      ses.protocol.unhandle('https');
+      f.closeTab(ctx, et.id);
+      f.closed.splice(-1);
+      for (const x of f.hist().list({ q: 'elblock.test', limit: 50 }).items) f.hist().remove(x.id);
+      f.selectTab(ctx, cur.id);
+      await settle();
+    }
+
+    // ---- Duck.ai: 装成 DuckDuckGo 浏览器, 把问题交给它 (假的 duck.ai 网页) ----
+    {
+      const ses = cur.view.webContents.session;
+      const FAKE_AI = `<!doctype html><meta charset="utf-8"><title>Duck.ai</title><script>
+        (async () => {
+          const b = navigator.duckduckgo.createMessageBridge('aiChat');
+          const c = await b.request('getAIChatNativeConfigValues');
+          const p = c.supportsNativePrompt ? await b.request('getAIChatNativePrompt') : null;
+          document.documentElement.dataset.r = JSON.stringify({ platform: navigator.duckduckgo.platform, native: c.supportsNativePrompt, p });
+        })().catch((e) => { document.documentElement.dataset.r = 'err ' + e.message; });
+      </script>`;
+      ses.protocol.handle('https', (req) => (new URL(req.url).hostname === 'duck.ai'
+        ? new Response(FAKE_AI, { headers: { 'content-type': 'text/html; charset=utf-8' } })
+        : require('electron').net.fetch(req, { bypassCustomProtocolHandlers: true })));
+      const aiTitle = async (t) => {
+        let r = '';
+        for (let i = 0; i < 40 && !r; i++) {
+          r = await t.view.webContents.executeJavaScript(`document.documentElement.dataset.r || ''`).catch(() => '');
+          if (!r) await wait(100);
+        }
+        try { return JSON.parse(r); } catch { return r; }
+      };
+      const PF = process.platform === 'darwin' ? 'macos' : 'windows';
+      // 新标签页的框切到 Duck.ai, 打字回车
+      const ht = f.addTab(ctx);
+      await settle();
+      await ht.view.webContents.executeJavaScript(`document.querySelector('#mode [data-mode=ai]').click(); q.value = '你好呀'; document.getElementById('f').requestSubmit(); 0`);
+      await settle();
+      let r = await aiTitle(ht);
+      check('新标签页问 Duck.ai: duck.ai 认出 DuckDuckGo 浏览器, 拿到问题自动发', urlOf(ht).startsWith('https://duck.ai/') && r?.platform === PF && r.native === true
+        && r.p?.tool === 'query' && r.p.query.prompt === '你好呀' && r.p.query.autoSubmit === true, JSON.stringify(r));
+      ht.view.webContents.reload();
+      await settle();
+      r = await aiTitle(ht);
+      check('问题只给一次: 重新加载就没有了', r?.native === false && r.p === null, JSON.stringify(r));
+      // 右键选中的字: 用 Duck.ai 总结 (开在右边的新标签页)
+      const k = ctx.tabs.length;
+      menuOf({ selectionText: '一段要总结的字' }).find((i) => i.label === T.duckSummarize).click();
+      await settle();
+      const st = activeTabOf();
+      r = await aiTitle(st);
+      check('右键用 Duck.ai 总结', ctx.tabs.length === k + 1 && r?.p?.tool === 'summary' && r.p.summary.text === '一段要总结的字' && r.p.summary.sourceURL === 'https://example.org/', JSON.stringify(r));
+      check('别的网站上没有 navigator.duckduckgo', (await cur.view.webContents.executeJavaScript(`'duckduckgo' in navigator`)) === false);
+      ses.protocol.unhandle('https');
+      f.closeTab(ctx, st.id);
+      f.closeTab(ctx, ht.id);
+      f.closed.splice(-2);
+      for (const x of f.hist().list({ q: 'duck.ai', limit: 50 }).items) f.hist().remove(x.id); // 测试开的假网页, 别留在历史记录里
+      f.selectTab(ctx, cur.id);
+      await settle();
+    }
 
     // ---- 在网页里找字 ----
     f.openFind(ctx);
@@ -1225,8 +1753,22 @@ module.exports = async function shoot(dir, ctx, f) {
       check('问 Duck.ai 时不列搜索建议', !f.panels(ctx).suggest?.shown);
       await cap('h3-duckai.png');
       await njs(`q.value = 'hi 你好'; 0`);
-      const toAi = await navOf(nwc, () => njs(`document.getElementById('f').requestSubmit(); 0`));
-      check('回车: 打开 Duck.ai, 字带过去', toAi === 'https://duck.ai/chat?q=hi%20%E4%BD%A0%E5%A5%BD', toAi);
+      // 主程序打开 Duck.ai (不是网页自己跳), 问题放在标签上等 duck.ai 来拿; 用一个空的假 duck.ai 接住 (不上网), 再退回新标签页
+      {
+        const { session: S2, net: N2 } = require('electron');
+        S2.defaultSession.protocol.handle('https', (req) => (new URL(req.url).hostname === 'duck.ai'
+          ? new Response('<!doctype html><title>Duck.ai</title>', { headers: { 'content-type': 'text/html; charset=utf-8' } })
+          : N2.fetch(req, { bypassCustomProtocolHandlers: true })));
+        await njs(`document.getElementById('f').requestSubmit(); 0`);
+        await settle();
+        const ntTab = ctx.tabs.find((t) => t.view.webContents === nwc);
+        check('回车: 打开 Duck.ai, 问题交过去', nwc.getURL() === 'https://duck.ai/chat' && ntTab?.duckPrompt?.prompt.query.prompt === 'hi 你好', `${nwc.getURL()} ${JSON.stringify(ntTab?.duckPrompt)}`);
+        if (ntTab) ntTab.duckPrompt = null;
+        nwc.navigationHistory.goBack();
+        await settle();
+        S2.defaultSession.protocol.unhandle('https');
+        for (const x of f.hist().list({ q: 'duck.ai', limit: 50 }).items) f.hist().remove(x.id);
+      }
       await njs(`document.querySelector('#mode [data-mode=search]').click(); q.value = 'exa'; 0`);
       const toSearch = await navOf(nwc, () => njs(`document.getElementById('f').requestSubmit(); 0`));
       check('切回搜索: 照常用 DuckDuckGo 搜', toSearch.startsWith('https://duckduckgo.com/?q=exa'), toSearch);
@@ -1246,6 +1788,75 @@ module.exports = async function shoot(dir, ctx, f) {
       FV.remove(FV.list()[0].id);
       f.favsChanged();
     }
+    // ---- Tor 窗口: 用假的 tor (test/fake-tor.js, 本机的小代理, 不连任何网络), 看网页是不是都走它 ----
+    {
+      const os = require('os');
+      const tlog = path.join(os.tmpdir(), `zhixin-fake-tor-${process.pid}.log`);
+      fs.writeFileSync(tlog, '');
+      const sitePort = site.address().port;
+      let torMode = 'fail';
+      f.setTorTest((port) => [process.execPath, [path.join(__dirname, '..', 'test', 'fake-tor.js'), String(port), String(sitePort), tlog, torMode],
+        { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }]);
+      const seen = () => fs.readFileSync(tlog, 'utf8').trim().split('\n').filter(Boolean);
+      const torCtx = () => [...f.windows.values()].find((c) => c.tor);
+      // 连不上: 连接页写着连不上, 有「重试」
+      await f.openTor('http://zxtest.onion/iconpage', { newWindow: true });
+      let tc = torCtx();
+      await wait(1500);
+      await settle(tc);
+      const tt = () => tc.tabs[0];
+      const tjs = (c) => tt().view.webContents.executeJavaScript(c, true);
+      check('Tor 窗口: 先显示连接的页面, 连不上写着连不上、有重试', urlOf(tt()).startsWith('tor.html?url=') && f.tor().state().status === 'error'
+        && (await tjs(`document.getElementById('what').textContent === ${JSON.stringify(T.torFailed)} && !document.getElementById('retry').hidden`)), urlOf(tt()));
+      check('Tor 窗口: 深紫色, 标签那排右边是洋葱图标', await tc.win.webContents.executeJavaScript(`document.body.classList.contains('tor') && document.body.classList.contains('private')
+        && !document.getElementById('private-mark').hidden && document.getElementById('private-mark').title === ${JSON.stringify(T.torWin)}`));
+      check('Tor 窗口: 网页只走 tor 的代理, 视频通话那套 (WebRTC) 不绕过去', (await f.torSes().resolveProxy('https://example.com/')).startsWith('SOCKS5 127.0.0.1:')
+        && (await f.torSes().resolveProxy('http://127.0.0.1/')).startsWith('SOCKS5') && tt().view.webContents.getWebRTCIPHandlingPolicy() === 'disable_non_proxied_udp');
+      check('平常的窗口不走 tor', (await require('electron').session.defaultSession.resolveProxy('https://example.com/')) === 'DIRECT');
+      await cap('tor-failed.png', tc);
+      // 点重试 (这回假的 tor 能连上): 连上了换成要打开的网页, 连接页不留在后退记录里
+      torMode = 'ok';
+      await tjs(`document.getElementById('retry').click(); 0`);
+      for (let i = 0; i < 40 && !urlOf(tt()).startsWith('http'); i++) await wait(150);
+      await settle(tc);
+      await wait(600);
+      const ttab = tt();
+      check('Tor 连上了: 打开要去的网页, 网站名字交给 tor 去查 (.onion 也行)', f.tor().state().status === 'ready' && ttab.view.webContents.getURL() === 'http://zxtest.onion/iconpage'
+        && seen().includes('zxtest.onion:80'), `${ttab.view.webContents.getURL()} ${JSON.stringify(seen())}`);
+      check('连接页不在后退记录里', !ttab.view.webContents.navigationHistory.canGoBack());
+      for (let i = 0; i < 30 && !String(ttab.icon || '').startsWith('data:'); i++) await wait(100);
+      // 网页和图标可能走同一条连接, 代理只记一次; 是 data: 就说明是 Tor 窗口自己的 session (只走 tor) 拿的, 不是工具栏直接连
+      check('Tor 窗口里的网页图标也是经过 tor 拿的', String(ttab.icon || '').startsWith('data:image/'), String(ttab.icon).slice(0, 30));
+      await cap('tor-page.png', tc);
+      // 再开新标签: 已经连上, 直接打开; 本机的地址也走 tor
+      const n0 = seen().length;
+      const t2 = f.addTab(tc, `${base}/x`);
+      await settle(tc);
+      check('Tor 窗口的新标签也走 tor (本机地址也是)', urlOf(t2) === `${base}/x` && seen().slice(n0).includes(`127.0.0.1:${sitePort}`), JSON.stringify(seen().slice(n0)));
+      check('Tor 窗口不记历史记录', !f.hist().all().some((h) => h.url.includes('zxtest.onion')));
+      // 菜单: ☰ 和右键链接
+      check('☰ 菜单有「新建 Tor 窗口」', f.mainMenuItems(ctx, null).some((i) => i.label === T.newTor));
+      const lm = f.pageMenu(tc, ttab, { ...P({}), linkURL: 'http://zxtest.onion/a', linkText: 'a' }).map((i) => i.label);
+      check('Tor 窗口里右键链接没有「在 Tor 窗口中打开」(本来就是)', !lm.includes(T.openLinkTor) && !lm.includes(T.openLinkPrivate) && lm.includes(T.openLinkWindow));
+      // 平常窗口右键链接「在 Tor 窗口中打开链接」: 开在开着的 Tor 窗口里
+      const nT = tc.tabs.length;
+      f.pageMenu(ctx, cur, { ...P({}), linkURL: `${base}/y`, linkText: 'y' }).find((i) => i.label === T.openLinkTor).click();
+      await wait(300);
+      await settle(tc);
+      check('平常窗口右键「在 Tor 窗口中打开链接」: 开在 Tor 窗口里', tc.tabs.length === nT + 1 && urlOf(tc.tabs[tc.tabs.length - 1]) === `${base}/y`
+        && f.windows.size === [...f.windows.values()].length);
+      // 全关了: tor 停掉, 那个 session 不要了
+      tc.win.close();
+      await wait(800);
+      check('Tor 窗口全关了: tor 停了', !torCtx() && !f.tor().running() && f.torSes() === null);
+      f.setTorTest(() => { throw new Error('测试时不跑真的 tor'); });
+      fs.rmSync(tlog, { force: true });
+      f.selectTab(ctx, cur.id);
+      await settle();
+    }
+
+    await fpChecks(site.address().port);
+
     // ---- 乌龟播放器和设置页 (假的 YouTube 网页, 不上网) ----
     {
       const { session: S, net } = require('electron');
@@ -1307,10 +1918,19 @@ module.exports = async function shoot(dir, ctx, f) {
       const ytTab = tab();
       f.commands.settings(ctx);
       await settle();
-      check('设置页: 六行', await js(`[...document.querySelectorAll('.set')].filter((r) => !r.hidden).length`) === (process.platform === 'darwin' ? 6 : 5));
+      check('设置页: 七行', await js(`[...document.querySelectorAll('.set')].filter((r) => !r.hidden).length`) === (process.platform === 'darwin' ? 7 : 6));
+      check('设置页: 搜索引擎默认 DuckDuckGo, 能选 Brave Search', f.searchEngine() === 'ddg'
+        && await js(`JSON.stringify([...document.getElementById('engine').options].map((o) => o.text)) + document.getElementById('engine').value`) === '["DuckDuckGo","Brave Search"]ddg');
       check('设置页: 乌龟播放器是每次问, 书签栏开着', await js(`document.querySelector('.seg .on').dataset.v === 'ask' && document.getElementById('bar').checked
         && [...document.querySelectorAll('.seg button')].map((b) => b.textContent).join() === ${JSON.stringify([T.modeAlways, T.modeAsk, T.modeNever].join())}`));
       await cap('settings.png');
+      await js(`{ const s = document.getElementById('engine'); s.value = 'brave'; s.dispatchEvent(new Event('change')); } 0`);
+      await wait(300);
+      const bRows = f.suggestRows('天气', []);
+      check('选了 Brave Search: 打字回车去它那里搜', f.searchEngine() === 'brave' && bRows[0].url === 'https://search.brave.com/search?q=' + encodeURIComponent('天气'), JSON.stringify(bRows[0]));
+      await js(`{ const s = document.getElementById('engine'); s.value = 'ddg'; s.dispatchEvent(new Event('change')); } 0`);
+      await wait(300);
+      check('换回 DuckDuckGo', f.searchEngine() === 'ddg' && f.suggestRows('天气', [])[0].url.startsWith('https://duckduckgo.com/?q='));
       await js(`document.getElementById('bar').click(); 0`);
       await wait(300);
       check('设置页: 关掉书签栏', f.marks().bar === false);
@@ -1597,6 +2217,39 @@ module.exports = async function shoot(dir, ctx, f) {
       check('书签、密码留着', f.marks().list().some((b) => b.title === '留着的书签') && f.pwds().list().length === 1);
       check('记开着的标签: 也只剩一个', f.sessionData().windows.length === 1 && f.sessionData().windows[0].tabs.length === 1);
       await cap('f2-after-fire.png');
+
+      // 防火这个网站: ☰ 菜单里加上, 删除时它的 Cookie 和存的东西留着, 别的照样清
+      {
+        const FP = f.fp();
+        f.go('https://example.org/');
+        await settle();
+        const mi = () => f.mainMenuItems(ctx, null).map((i) => i.label);
+        check('☰ 菜单: 网页上有「防火这个网站」, 无痕窗口没有', mi().includes(T.fireproof) && !f.mainMenuItems(priv, null).some((i) => i.label === T.fireproof));
+        f.mainMenuItems(ctx, null).find((i) => i.label === T.fireproof).click();
+        check('点了: 按整个网站记, 菜单换成「取消防火」', JSON.stringify(FP.list()) === '["example.org"]' && mi().includes(T.unfireproof) && !mi().includes(T.fireproof));
+        await f.activeTab(ctx).view.webContents.executeJavaScript(`localStorage.setItem('zx', 'keep'); 0`);
+        const exp = Date.now() / 1000 + 3600;
+        await S.defaultSession.cookies.set({ url: 'https://sub.example.org/', name: 'keep', value: '1', domain: '.example.org', expirationDate: exp });
+        await S.defaultSession.cookies.set({ url: 'https://example.com/', name: 'gone', value: '1', expirationDate: exp });
+        let detail = '';
+        dialog.showMessageBox = async (w, o) => { detail = (o || w).detail; return { response: 0 }; };
+        check('防火以后删除', (await f.fire(ctx)) === true);
+        dialog.showMessageBox = realBox;
+        await settle();
+        const names = (await S.defaultSession.cookies.get({})).map((c) => c.name);
+        check('删除时问的话里写着留下哪个网站', detail === T.fireDetailKeep.replace('%s', 'example.org'), detail);
+        check('防火的网站 Cookie 留着, 别的网站的清了', JSON.stringify(names) === '["keep"]', JSON.stringify(names));
+        f.go('https://example.org/');
+        await settle();
+        check('防火的网站存的东西 (localStorage) 也留着', (await f.activeTab(ctx).view.webContents.executeJavaScript(`localStorage.getItem('zx')`)) === 'keep');
+        f.mainMenuItems(ctx, null).find((i) => i.label === T.unfireproof).click();
+        check('取消防火', FP.list().length === 0 && mi().includes(T.fireproof));
+        dialog.showMessageBox = async () => ({ response: 0 });
+        await f.fire(ctx);
+        dialog.showMessageBox = realBox;
+        await settle();
+        check('取消以后再删除: 它的 Cookie 也清了', (await S.defaultSession.cookies.get({})).length === 0);
+      }
       priv.win.close();
       await wait(800);
     }
@@ -2018,6 +2671,8 @@ out.onclick = () => postMessage({ removeUserData: true }, location.origin);
       await cap('g4-toolbar-revived.png');
       pages.close();
     }
+
+    await wenguChecks();
 
     // 一个一个关掉, 最后一个关了窗口也该关
     while (ctx.tabs.length > 1) f.closeTab(ctx, ctx.active);

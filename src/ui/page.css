@@ -51,6 +51,24 @@ body.home.picking #mascot, body.home.picking #mode, body.home.picking #favs, bod
 #mascot { display: flex; justify-content: center; margin-bottom: 18px; }
 #mascot svg { width: 132px; height: 132px; }
 
+/* 温故: 小乌龟下面 */
+#wengu {
+  display: block;
+  margin: -6px auto 18px;
+  padding: 6px 16px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+}
+#wengu[hidden] { display: none; }
+#wengu:hover { background: var(--hover); }
+body.home.picking #wengu { display: none; }
+
 /* 搜索 / Duck.ai */
 #mode {
   display: flex;
@@ -458,6 +476,18 @@ body.settings .act {
   cursor: pointer;
 }
 body.settings .act:hover { background: var(--hover); }
+body.settings select {
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+body.settings select:hover { background: var(--hover); }
 body.settings label.set { cursor: pointer; }
 .switch {
   appearance: none;
@@ -484,3 +514,21 @@ body.settings label.set { cursor: pointer; }
 }
 .switch:checked { background: var(--accent); }
 .switch:checked::after { left: 18px; }
+
+/* Tor 窗口连接时的页面 */
+body.tor { /* 跟 Tor 窗口一样一律深紫色 */
+  color-scheme: dark;
+  --bg: #1c1430;
+  --fg: #e8e8ea;
+  --muted: #a5a5ab;
+  --line: #3d3256;
+  --accent: #c4a7ff;
+  background: var(--bg);
+  color: var(--fg);
+}
+body.tor main { text-align: center; }
+#onion { width: 56px; height: 56px; fill: none; stroke: var(--accent); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; margin-bottom: 18px; }
+#bar { width: 260px; height: 4px; margin: 22px auto 0; border-radius: 2px; background: var(--line); overflow: hidden; }
+#bar[hidden], #retry[hidden] { display: none; }
+#bar i { display: block; height: 100%; width: 3%; background: var(--accent); transition: width 0.3s; }
+body.tor #retry { margin-top: 10px; }

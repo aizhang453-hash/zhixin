@@ -27,6 +27,12 @@ function button(svg, title, fn) {
 
 function render(items) {
   list.textContent = '';
+  if (!items.length) { // 从 ☰ 菜单打开时可能还没下载过
+    const empty = document.createElement('div');
+    empty.className = 'dl-empty';
+    empty.textContent = T.noDownloads;
+    list.append(empty);
+  }
   for (const d of items) {
     const row = document.createElement('div');
     row.className = 'item ' + ({ completed: 'done', progressing: 'going', cancelled: 'cancelled' }[d.state] || 'bad');

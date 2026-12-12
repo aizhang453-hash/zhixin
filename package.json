@@ -1,7 +1,7 @@
 {
   "name": "zhixin",
   "productName": "Zhixin",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "main": "src/main.js",
   "scripts": {
@@ -11,8 +11,9 @@
     "mac": "electron-builder --mac --arm64",
     "win": "electron-builder --win --x64",
     "consent": "node scripts/consent.js",
-    "premac": "node scripts/consent.js",
-    "prewin": "node scripts/consent.js"
+    "premac": "node scripts/consent.js && sh scripts/wengu.sh",
+    "prewin": "node scripts/consent.js && sh scripts/wengu.sh",
+    "wengu": "sh scripts/wengu.sh"
   },
   "build": {
     "appId": "io.github.aizhang453-hash.zhixin",
@@ -28,6 +29,12 @@
       "node_modules/@duckduckgo/autoconsent/LICENSE",
       "node_modules/@duckduckgo/autoconsent/dist/autoconsent.cjs.js",
       "node_modules/@duckduckgo/autoconsent/rules/compact-rules.json"
+    ],
+    "extraResources": [
+      {
+        "from": "wengu-web/web",
+        "to": "wengu"
+      }
     ],
     "directories": {
       "output": "dist.noindex"

@@ -29,3 +29,18 @@ test('空的什么也不做', () => {
   assert.equal(toUrl('   '), null);
   assert.equal(toUrl(undefined), null);
 });
+
+test('选了 Brave Search 就用它搜', () => {
+  const B = 'https://search.brave.com/search?q=';
+  assert.equal(toUrl('天气', 'brave'), B + encodeURIComponent('天气'));
+  assert.equal(toUrl('example.com', 'brave'), 'https://example.com'); // 网址照样直接打开
+  assert.equal(toUrl('天气', 'nope'), S + encodeURIComponent('天气')); // 不认得的照 DuckDuckGo
+  assert.equal(toUrl.engineOf('brave').suggest, 'https://search.brave.com/api/suggest?q=');
+});
+
+test('认得两家的搜索结果页', () => {
+  assert.ok(toUrl.isSearch(S + 'x'));
+  assert.ok(toUrl.isSearch('https://search.brave.com/search?q=x'));
+  assert.ok(!toUrl.isSearch('https://search.brave.com/'));
+  assert.ok(!toUrl.isSearch('https://example.com/?q=x'));
+});

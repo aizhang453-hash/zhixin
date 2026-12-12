@@ -5,4 +5,6 @@ dist.noindex/
 .claude/
 # 由 scripts/consent.js 从 @duckduckgo/autoconsent 拼出来 (npm start、npm run mac 前会自动生成)
 src/consent-preload.js
+# 由 scripts/wengu.sh 从旁边的温故仓库复制 (npm run mac 前会自动复制)
+wengu-web/
 .DS_Store

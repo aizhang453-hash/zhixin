@@ -90,6 +90,7 @@ body.none #count { color: var(--bad); }
 
 /* 下载列表 */
 #list { padding: 6px; }
+.dl-empty { padding: 12px 10px; color: var(--muted); font-size: 13px; text-align: center; }
 .item {
   display: flex;
   align-items: center;
@@ -196,6 +197,7 @@ body.none #count { color: var(--bad); }
   font-size: 13px;
 }
 .opt span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.opt .small { height: 26px; padding: 0 12px; border-radius: 13px; border: 1px solid var(--line); font: inherit; font-size: 12px; }
 .bubble .switch {
   appearance: none;
   flex: none;

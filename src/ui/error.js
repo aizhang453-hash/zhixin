@@ -26,5 +26,5 @@ document.getElementById('host').textContent = host;
 
 const retry = document.getElementById('retry');
 retry.textContent = CRASH[kind] ? T.reload : T.retry;
-if (/^https?:\/\//i.test(url) || (CRASH[kind] && /^file:\/\//i.test(url))) retry.href = url;
+if (/^(https?|wengu):\/\//i.test(url) || (CRASH[kind] && /^file:\/\//i.test(url))) retry.href = url;
 else retry.remove();
