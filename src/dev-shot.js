@@ -156,6 +156,49 @@ module.exports = async function shoot(dir, ctx, f) {
     const fresh = await wwc().executeJavaScript('document.body.innerText');
     check('温故首页 (还没卡片): 叫人连上网页版的仓库', fresh.includes('连上网页版用的仓库'), fresh.slice(0, 120).replace(/\n/g, ' '));
     await cap('w0-wengu-empty.png');
+    // 扫码连接: 假的摄像头放一张二维码 (测试不碰真的摄像头), 先放不是温故的, 再放温故的连接二维码 (假仓库假密钥, 不点「连接」)
+    {
+      const { pathToFileURL } = require('node:url');
+      const { qrMatrix } = await import(pathToFileURL(path.join(require('./wengu.js').wenguDir(app), 'js', 'qr.js')).href);
+      const camFile = path.join(process.env.BROWSER_SHOT, 'fake-camera.y4m');
+      const writeCam = (text) => { // 640x480 一帧: 白底黑格, 放在正中间 (text 空就只有白底)
+        const m = text ? qrMatrix(text) : [];
+        const W = 640, H = 480, k = Math.floor((H * 0.8) / (m.length + 8));
+        const y = Buffer.alloc(W * H, 235);
+        const x0 = Math.floor((W - m.length * k) / 2), y0 = Math.floor((H - m.length * k) / 2);
+        m.forEach((row, r) => row.forEach((dark, c) => {
+          if (!dark) return;
+          for (let dy = 0; dy < k; dy++) y.fill(16, (y0 + r * k + dy) * W + x0 + c * k, (y0 + r * k + dy) * W + x0 + (c + 1) * k);
+        }));
+        fs.writeFileSync(camFile, Buffer.concat([Buffer.from(`YUV4MPEG2 W${W} H${H} F30:1 Ip A1:1 C420jpeg\nFRAME\n`), y, Buffer.alloc((W * H) / 2, 128)]));
+      };
+      const wjs = (c) => wwc().executeJavaScript(c);
+      await wjs(`location.hash = '#/sync'`);
+      await wait(600);
+      check('温故同步页 (还没连上): 有「扫码连接」', (await wjs(`!!document.querySelector('.scan-btn')`)) === true);
+      writeCam('https://example.com/');
+      await wjs(`document.querySelector('.scan-btn').click()`);
+      let m1 = '';
+      for (let i = 0; i < 40 && !m1; i++) { await wait(200); m1 = await wjs(`document.querySelector('dialog[open] .sync-msg')?.textContent || ''`); }
+      check('扫到别的二维码: 写着不是温故的', m1 === '不是温故的二维码', m1);
+      await cap('w0-wengu-scan.png');
+      await wjs(`document.querySelector('dialog[open]').close()`);
+      await wait(300);
+      const cdata = Buffer.from(JSON.stringify({ r: 'someone/wengu-data', t: 'github_pat_zxtest' })).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      writeCam(`https://someone.github.io/wengu/#/sync/connect/${cdata}`);
+      await wjs(`document.querySelector('.scan-btn').click()`);
+      let h1 = '';
+      for (let i = 0; i < 40 && !h1.startsWith('#/sync/connect'); i++) { await wait(200); h1 = await wjs('location.hash'); }
+      await wait(300);
+      const t1 = await wjs('document.body.innerText');
+      // 温故打开连接页后自己把密钥从网址里拿掉 (只剩 #/sync/connect)
+      check('扫到温故的连接二维码: 到连接页 (要点「连接」才连), 摄像头关了', h1.startsWith('#/sync/connect') && !h1.includes('zxtest') && t1.includes('someone/wengu-data')
+        && (await wjs(`!document.querySelector('dialog[open]')`)) === true, h1.slice(0, 40) + ' ' + t1.slice(0, 80).replace(/\n/g, ' '));
+      await cap('w0-wengu-scanned.png');
+      await wjs(`location.hash = '#/'`);
+      await wait(400);
+      writeCam(''); // 换回没有二维码的 (要权限那几项检查还要用摄像头)
+    }
     // 放 30 张新卡片 (用温故自己的程序存), 再打开
     await wwc().executeJavaScript(`Promise.all([import('/js/store.js'), import('/js/plan.js')]).then(([s, p]) => {
       const cards = Array.from({ length: 30 }, (_, i) => s.makeCard('w' + i, 'd' + i));

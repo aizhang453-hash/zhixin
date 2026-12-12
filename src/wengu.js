@@ -2,6 +2,7 @@
 // 温故存的东西 (卡片、题目、同步的设置……) 放在单独的存储 persist:wengu 里: 一键删除、拦广告、翻译这些都碰不到它;
 // 只有这个存储认 wengu://, 平常的网页打不开温故。
 const path = require('node:path');
+const { kindsOf } = require('./perms.js');
 const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
 const { protocol, session, net } = require('electron');
@@ -67,13 +68,17 @@ function serve(dir) {
   };
 }
 
-// 温故的存储: 打开温故的文件; 温故要的权限 (天气的定位、录音的麦克风、粘贴) 直接给 —— 是程序自己带的
-function setupSession({ dir, track }) {
+// 温故的存储: 打开温故的文件; 温故要的权限 (天气的定位、录音的麦克风、扫码的摄像头、粘贴) 直接给 —— 是程序自己带的
+// grant(kinds, cb): 摄像头、麦克风还要苹果系统同意 (跟平常网页一样走主程序的 grant)
+function setupSession({ dir, track, grant = null }) {
   const ses = session.fromPartition(PARTITION);
   ses.protocol.handle(SCHEME, serve(dir));
   const ours = (u) => isWengu(u || '');
   ses.setPermissionRequestHandler((wc, permission, cb, details) => {
-    cb(permission !== 'openExternal' && ours(details.requestingUrl || wc.getURL()));
+    const ok = permission !== 'openExternal' && ours(details.requestingUrl || wc.getURL());
+    const kinds = ok && permission === 'media' && grant ? kindsOf(permission, details) : null;
+    if (kinds) return grant(kinds, cb);
+    cb(ok);
   });
   ses.setPermissionCheckHandler((_wc, permission, origin) => permission !== 'openExternal' && ours(origin));
   if (track) track(ses);

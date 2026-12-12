@@ -50,6 +50,12 @@ if (SHOT) {
   app.setPath('downloads', path.join(SHOT, 'downloads')); // 测试下载的东西也不放进真的下载文件夹
   require('node:fs').mkdirSync(path.join(SHOT, 'downloads'), { recursive: true });
   app.commandLine.appendSwitch('mute-audio');
+  // 测试不碰真的摄像头、麦克风: 假的摄像头放 fake-camera.y4m (扫码那项检查写进去一张二维码)
+  app.commandLine.appendSwitch('use-fake-device-for-media-stream');
+  app.commandLine.appendSwitch('use-file-for-fake-video-capture', path.join(SHOT, 'fake-camera.y4m'));
+  // 先放一帧灰的: 没有这个文件网页就找不到摄像头, 不会来要权限 (要权限那几项检查要它)
+  require('node:fs').writeFileSync(path.join(SHOT, 'fake-camera.y4m'), Buffer.concat([
+    Buffer.from('YUV4MPEG2 W640 H480 F30:1 Ip A1:1 C420jpeg\nFRAME\n'), Buffer.alloc(640 * 480 * 1.5, 128)]));
   // 主程序出错时 Electron 本来会弹个框等人点; 测试窗口在后面、没人点, 会一直卡住 → 只写进日志
   process.on('uncaughtException', (e) => console.error('主程序出错!', e));
   // 测试窗口在别的窗口后面时系统会让它慢下来 (定时器拖延), 测试就不准了
@@ -3145,7 +3151,7 @@ app.whenReady().then(() => {
   stats = createStats(statStore);
   setupSession(session.defaultSession, perms, true);
   WENGU_DIR = wengu.wenguDir(app);
-  wenguSes = wengu.setupSession({ dir: WENGU_DIR, track: (s) => dl.track(s, downloadsChanged) });
+  wenguSes = wengu.setupSession({ dir: WENGU_DIR, track: (s) => dl.track(s, downloadsChanged), grant });
   const histStore = jsonFile(path.join(ud, 'history.json'), {}, 3000);
   const markStore = jsonFile(path.join(ud, 'bookmarks.json'), {});
   sessionStore = jsonFile(path.join(ud, 'session.json'), {}, 0);
