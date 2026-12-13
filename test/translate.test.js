@@ -55,6 +55,20 @@ test('翻译模型: 下载对指纹; 指纹不对不留', async () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('翻译模型: 给了别的下载路 (Tor 窗口里走 Tor), 清单和文件都从那条路下, 不碰平常的', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zhixin-tr-'));
+  const records = [{ fromLang: 'en', toLang: 'fr', version: '1.0', fileType: 'model', name: 'm', filter_expression: '', attachment: { location: 'm', hash: '0'.repeat(64), size: 1 } },
+    { fromLang: 'en', toLang: 'fr', version: '1.0', fileType: 'vocab', name: 'v', filter_expression: '', attachment: { location: 'v', hash: '0'.repeat(64), size: 1 } }];
+  const plain = [];
+  const viaTor = [];
+  const answer = (u) => (u.includes('firefox.settings') ? { ok: true, json: async () => ({ data: records }) } : { ok: true, body: new Blob([Buffer.from('x')]).stream() });
+  const t = createTranslator({ dir, fetch: async (u) => { plain.push(u); return answer(u); }, fork: () => { throw new Error('no'); }, os: 'Darwin' });
+  await assert.rejects(t.prepare('en', 'fr', null, async (u) => { viaTor.push(u); return answer(u); }), /hash/);
+  assert.equal(plain.length, 0);
+  assert.ok(viaTor.some((u) => u.includes('firefox.settings')) && viaTor.length >= 2);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 // 真的翻一句 (要先有下载好的引擎和模型: ZHIXIN_TR_FILES=放 bergamot.wasm、model、lex、srcvocab、trgvocab 的文件夹)
 test('翻译引擎: 真的翻英语到中文', { skip: !process.env.ZHIXIN_TR_FILES }, async () => {
   const d = process.env.ZHIXIN_TR_FILES;

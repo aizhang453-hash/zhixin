@@ -272,3 +272,21 @@ body.none #count { color: var(--bad); }
 .tr .btns { align-items: center; }
 .tr #status { flex: 1; min-width: 0; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bubble .main:disabled { opacity: 0.5; filter: none; }
+
+/* 网页全屏时的提示「按 Esc 退出全屏」: 深色, 深浅色系统都一样 */
+body.fullnote {
+  border: 0;
+  background: #2b2c2f;
+  color: #ffffff;
+  font-size: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.fullnote kbd {
+  margin: 0 5px;
+  padding: 1px 6px;
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  border-radius: 4px;
+  font: inherit;
+}

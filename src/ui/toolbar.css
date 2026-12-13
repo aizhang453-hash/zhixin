@@ -275,11 +275,20 @@ body.resizing { cursor: col-resize; }
   position: absolute;
   left: 4px;
   top: 4px;
-  width: 26px;
+  width: auto;
+  min-width: 26px;
+  box-sizing: border-box;
   height: 24px;
+  padding: 0 5px;
   border-radius: 12px;
   color: var(--dim);
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
+/* 没加密的网页: 图标后面写「不安全」 */
+#insecure { font-size: 12.5px; white-space: nowrap; }
+#insecure[hidden] { display: none; }
 #site[hidden] { display: none; }
 #wengu[hidden] { display: none; }
 #site svg { width: 16px; height: 16px; }

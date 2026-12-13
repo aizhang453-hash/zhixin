@@ -1,5 +1,5 @@
 // 网站要的权限 (摄像头、麦克风、位置、通知、读剪贴板): 每个网站 (按 origin) 允许过、不允许过什么都记下来。
-const KINDS = ['camera', 'microphone', 'location', 'notifications', 'clipboard'];
+const KINDS = ['camera', 'microphone', 'location', 'notifications', 'clipboard', 'downloads']; // downloads: 自动下载好几个文件 (不是 Electron 的权限, main.js dlGate 问)
 
 // Electron 给的权限名 -> 我们的几样; 不认识的返回 null (一律不给)
 function kindsOf(permission, details = {}) {

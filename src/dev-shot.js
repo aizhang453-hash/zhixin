@@ -1005,6 +1005,58 @@ module.exports = async function shoot(dir, ctx, f) {
       await settle();
     }
 
+    // ---- 没加密的 http 网页: 地址栏写「不安全」(假的网页, 不上网); 加密的不写 (本机的不写在单元测试里) ----
+    {
+      const ses = cur.view.webContents.session;
+      const fake = (req) => (new URL(req.url).hostname === 'plain.test'
+        ? new Response('<!doctype html><meta charset="utf-8"><title>plain</title><p>没加密', { headers: { 'content-type': 'text/html; charset=utf-8' } })
+        : require('electron').net.fetch(req, { bypassCustomProtocolHandlers: true }));
+      ses.protocol.handle('http', fake);
+      ses.protocol.handle('https', fake);
+      const tag = () => ctx.win.webContents.executeJavaScript(`(() => { const t = document.getElementById('insecure'); const a = document.getElementById('addr');
+        return { shown: !t.hidden && t.offsetWidth > 0, text: t.textContent, pad: parseFloat(a.style.paddingLeft) || 0, site: document.getElementById('site').getBoundingClientRect().right - a.getBoundingClientRect().left }; })()`);
+      const pt = f.addTab(ctx, 'http://plain.test/');
+      await settle();
+      await wait(200);
+      let g = await tag();
+      check('http 网页: 地址栏写「不安全」, 网址不被盖住', g.shown && g.text === T.notSecure && g.pad > g.site, JSON.stringify(g));
+      await cap('3h-not-secure.png');
+      pt.view.webContents.loadURL('https://plain.test/').catch(() => {});
+      await settle();
+      await wait(200);
+      g = await tag();
+      check('https 网页: 不写「不安全」', !g.shown && g.pad === 36, JSON.stringify(g));
+      ses.protocol.unhandle('http');
+      ses.protocol.unhandle('https');
+      f.closeTab(ctx, pt.id);
+      f.closed.splice(-1);
+      for (const x of f.hist().list({ q: 'plain.test', limit: 50 }).items) f.hist().remove(x.id);
+      f.selectTab(ctx, cur.id);
+      await settle();
+    }
+
+    // ---- 网页全屏: 上面正中间提示「按 Esc 退出全屏」, 几秒后收起 ----
+    // 真的全屏会把测试窗口变成整个屏幕 (抢用户的屏幕), 这里只假装发全屏的事件
+    {
+      const fwc = cur.view.webContents;
+      fwc.emit('enter-html-full-screen');
+      await wait(700);
+      const np = ctx.panels.fullnote;
+      const text = np ? (await np.view.webContents.executeJavaScript('document.body.innerText')).replace(/\s+/g, ' ') : '';
+      const b = np?.view.getBounds();
+      const [cw] = ctx.win.getContentSize();
+      check('网页全屏: 上面正中间提示「按 Esc 退出全屏」', !!np?.shown && text.includes('Esc') && text.includes(T.fullNote.split('%s')[0].trim())
+        && Math.abs(b.x + b.width / 2 - cw / 2) <= 1 && b.y < 60 && cur.view.getBounds().y === 0, `${text} ${JSON.stringify(b)}`);
+      await cap('3i-full-note.png');
+      await wait(3600);
+      check('全屏的提示几秒后自己收起', !np.shown);
+      fwc.emit('enter-html-full-screen');
+      await wait(300);
+      fwc.emit('leave-html-full-screen');
+      await wait(200);
+      check('退出全屏: 提示马上收起, 网页回到工具栏下面', !np.shown && !cur.full && cur.view.getBounds().y > 0);
+    }
+
     // ---- Duck.ai: 装成 DuckDuckGo 浏览器, 把问题交给它 (假的 duck.ai 网页) ----
     {
       const ses = cur.view.webContents.session;
@@ -1115,7 +1167,7 @@ module.exports = async function shoot(dir, ctx, f) {
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const durl = `http://127.0.0.1:${server.address().port}/f`;
     check('下载按钮一开始没有', (await bar(`document.getElementById('dl').hidden`)) === true);
-    cur.view.webContents.downloadURL(durl);
+    f.dl.start(cur.view.webContents, durl);
     await wait(800);
     const sum = f.dl.summary();
     check('正在下载、有进度', sum.active === 1 && sum.progress > 0 && sum.progress < 1, JSON.stringify(sum));
@@ -1135,7 +1187,7 @@ module.exports = async function shoot(dir, ctx, f) {
     }
     await wait(400);
     await cap('3f-downloaded.png');
-    cur.view.webContents.downloadURL(durl);
+    f.dl.start(cur.view.webContents, durl);
     await wait(600);
     const dp = ctx.panels.downloads;
     await dp.view.webContents.executeJavaScript(`document.querySelector('.item.going button').click()`);
@@ -1147,6 +1199,89 @@ module.exports = async function shoot(dir, ctx, f) {
     await wait(300);
     check('Esc 收起下载列表', !dp.shown);
     server.close();
+
+    // ---- 网页自己一下子要下好几个文件: 第一个照下, 再要就先问 (按网站记住) ----
+    {
+      const many = http.createServer((req, res) => {
+        if (req.url.startsWith('/f')) {
+          const big = req.url.includes('big') ? Buffer.alloc(3 * 1024 * 1024, 65) : null; // 大的慢慢给, 看问的时候停没停住
+          res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': `attachment; filename="many${req.url.slice(2).replace(/\W/g, '')}.bin"`, ...(big ? { 'Content-Length': big.length } : {}) });
+          if (!big) return res.end('x');
+          let i = 0;
+          const tick = () => {
+            if (res.destroyed) return;
+            if (i >= big.length) return res.end();
+            res.write(big.subarray(i, i + 64 * 1024));
+            i += 64 * 1024;
+            setTimeout(tick, 20);
+          };
+          return tick();
+        }
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.end('<title>多个下载</title><p>下载</p>');
+      });
+      await new Promise((r) => many.listen(0, '127.0.0.1', r));
+      const port = many.address().port;
+      const files = () => fs.readdirSync(path.join(dir, 'downloads'));
+      const has = (n) => files().includes(`many${n}.bin`);
+      const hidden = () => files().some((n) => n.startsWith('.zhixin-wait-'));
+      const grab = (t, n) => t.view.webContents.executeJavaScript(`(() => { const a = document.createElement('a'); a.href = '/f${n}'; a.download = ''; document.body.append(a); a.click(); a.remove(); })()`);
+      const pp = () => ctx.panels.perm;
+      const t = f.addTab(ctx, `http://127.0.0.1:${port}/page`);
+      await settle();
+      await grab(t, 1);
+      await wait(700);
+      check('网页自己下载: 第一个照下、不问', has(1) && !pp()?.shown);
+      await grab(t, 2);
+      await wait(800);
+      check('网页没被点过又要下载: 先问「下载多个文件」, 下好的先藏着', !!pp()?.shown && !has(2) && hidden()
+        && (await pp().view.webContents.executeJavaScript('document.body.innerText')).includes(T.ask.downloads));
+      await cap('3g-many-downloads.png');
+      await grab(t, 3);
+      await wait(500);
+      check('又要下载: 还是那一个询问, 不多弹', t.permQ?.length === 1);
+      await pp().view.webContents.executeJavaScript(`document.getElementById('block').click()`);
+      await wait(800);
+      check('不允许: 都不下, 藏着的删了', !has(2) && !has(3) && !hidden() && !pp().shown, JSON.stringify(files()));
+      await grab(t, 4);
+      await wait(600);
+      check('不允许记住了: 再要下载不问、不下', !has(4) && !pp().shown);
+      t.view.webContents.sendInputEvent({ type: 'mouseDown', x: 5, y: 5, button: 'left', clickCount: 1 });
+      t.view.webContents.sendInputEvent({ type: 'mouseUp', x: 5, y: 5, button: 'left', clickCount: 1 });
+      await wait(300);
+      await grab(t, 5);
+      await wait(600);
+      check('点了网页以后又能下一个', has(5));
+      check('网站设置里有「自动下载」(关着)', f.siteInfo(ctx).perms.some((x) => x.kind === 'downloads' && !x.on));
+      // 另一个网站: 网页自己跳了一下也不重新算; 点允许: 下好的换成真的名字, 列在下载列表里
+      const t2 = f.addTab(ctx, `http://localhost:${port}/page`);
+      await settle();
+      await grab(t2, 6);
+      await wait(600);
+      await t2.view.webContents.executeJavaScript(`location.href = '/page?again'; 0`);
+      await settle();
+      await grab(t2, '7big');
+      await wait(800);
+      check('网页自己跳一下不算数, 还是要问', has(6) && !has('7big') && !!pp()?.shown && t2.view.webContents.getURL().endsWith('?again'));
+      const held = () => files().filter((n) => n.startsWith('.zhixin-wait-')).map((n) => fs.statSync(path.join(dir, 'downloads', n)).size)[0];
+      const h1 = held();
+      await wait(1200);
+      check('问的时候先停住, 不接着下', h1 !== undefined && h1 < 1024 * 1024 && held() === h1, `${h1} ${held()}`);
+      await pp().view.webContents.executeJavaScript(`document.getElementById('allow').click()`);
+      for (let i = 0; i < 50 && !has('7big'); i++) await wait(100);
+      await wait(300);
+      check('允许: 接着下完, 换成真的名字、列在下载列表里、藏着的没了', has('7big') && !hidden() && fs.statSync(path.join(dir, 'downloads', 'many7big.bin')).size === 3 * 1024 * 1024
+        && f.dl.items().some((d) => d.name === 'many7big.bin' && d.state === 'completed'));
+      await grab(t2, 8);
+      await grab(t2, 9);
+      await wait(800);
+      check('允许记住了: 好几个都下、不问', has(8) && has(9) && !pp().shown);
+      f.closeTab(ctx, t2.id);
+      f.closeTab(ctx, t.id);
+      f.selectTab(ctx, cur.id);
+      await settle();
+      many.close();
+    }
 
     // ---- 打印 (真打印会弹系统的打印框, 这里只看菜单) ----
     const printItem = Menu.getApplicationMenu().items.flatMap((x) => x.submenu?.items || []).find((i) => i.label === T.print);
@@ -1805,6 +1940,20 @@ module.exports = async function shoot(dir, ctx, f) {
         const third = ctx.tabs.find((t) => urlOf(t) === `${base}/third`);
         check('小窗口里开的新标签开在原来的窗口里, 本机文件不开', ctx.tabs.length === tn + 1 && !!third && wins() === n0 + 1, `${ctx.tabs.length - tn} ${wins() - n0}`);
         if (third) f.closeTab(ctx, third.id);
+        // 小窗口里点右键: 跟标签里一样有菜单, 跟标签有关的 (分屏、加书签、拦截这个东西) 不给; 新标签开在原来的窗口里
+        const pm = (o) => f.popupMenu(ctx, was, pop.webContents, P(o));
+        const pl = (o) => pm(o).map((i) => i.label || '—');
+        const linkM = pl({ linkURL: `${base}/fourth`, linkText: 'x' });
+        const blankM = pl({});
+        check('小窗口里右键: 有菜单, 链接能开成标签, 没有分屏、加书签、拦截这个东西', pop.webContents.listenerCount('context-menu') > 0
+          && linkM.includes(T.openLinkTab) && linkM.includes(T.copyLink) && !linkM.includes(T.openLinkSplit)
+          && blankM.includes(T.reload) && blankM.includes(T.inspect) && !blankM.includes(T.bookmarkPage) && !blankM.includes(T.blockEl), `${linkM.join(' | ')} // ${blankM.join(' | ')}`);
+        const tn2 = ctx.tabs.length;
+        pm({ linkURL: `${base}/fourth`, linkText: 'x' }).find((i) => i.label === T.openLinkTab).click();
+        await settle();
+        const fourth = ctx.tabs.find((t) => urlOf(t) === `${base}/fourth`);
+        check('小窗口里右键「在新标签页中打开」: 开在原来的窗口里', ctx.tabs.length === tn2 + 1 && !!fourth && wins() === n0 + 1);
+        if (fourth) f.closeTab(ctx, fourth.id);
         pop.close();
         for (let i = 0; i < 20 && ctx.popups.size; i++) await wait(100);
         check('小窗口关了就不记着', ctx.popups.size === 0 && wins() === n0);
@@ -1877,7 +2026,7 @@ module.exports = async function shoot(dir, ctx, f) {
     const privPop = [...(privCtx.popups || [])][0];
     // 无痕窗口里下载: 只列在无痕窗口里, 平常窗口的下载列表看不到
     const dlN = f.dl.items().length;
-    privTab.view.webContents.downloadURL('data:application/octet-stream;base64,aGk=');
+    f.dl.start(privTab.view.webContents, 'data:application/octet-stream;base64,aGk=');
     for (let i = 0; i < 30 && !f.dl.items(privCtx.ses).some((d) => d.state === 'completed'); i++) await wait(100);
     check('无痕窗口里下的只列在无痕窗口里', f.dl.items(privCtx.ses).length === 1 && f.dl.items().length === dlN && f.dl.summary().count === dlN,
       `${f.dl.items(privCtx.ses).length} ${f.dl.items().length - dlN}`);
@@ -2092,6 +2241,11 @@ module.exports = async function shoot(dir, ctx, f) {
       const t2 = f.addTab(tc, `${base}/x`);
       await settle(tc);
       check('Tor 窗口的新标签也走 tor (本机地址也是)', urlOf(t2) === `${base}/x` && seen().slice(n0).includes(`127.0.0.1:${sitePort}`), JSON.stringify(seen().slice(n0)));
+      // 翻译: Tor 窗口里下载翻译文件也走 tor (假的 tor 不连网络, 只看它是不是经过了 tor); 平常窗口不走
+      const n1 = seen().length;
+      await f.trFetchOf(tc)('https://firefox-settings-attachments.cdn.mozilla.net/zx-test').catch(() => {});
+      check('Tor 窗口里下载翻译文件也走 tor, 平常窗口不走', seen().slice(n1).includes('firefox-settings-attachments.cdn.mozilla.net:443') && f.trFetchOf(ctx) === null,
+        JSON.stringify(seen().slice(n1)));
       {
         // 网页开小窗口: Tor 窗口里开成标签 (标签一开就管住了视频通话那套), 不开真的小窗口
         const { BrowserWindow } = require('electron');

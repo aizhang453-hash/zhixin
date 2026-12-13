@@ -98,6 +98,7 @@ const isPage = (url, name) => {
 const pageUrl = (name) => pathToFileURL(path.join(UI, name)).href;
 const OWN_PAGES = ['home.html', 'error.html', 'history.html', 'bookmarks.html', 'passwords.html', 'import.html', 'danger.html', 'player.html', 'settings.html'];
 const isWeb = (url) => /^https?:/i.test(url || '');
+const { notSecure } = require('./secure.js');
 
 let hist; // 历史记录 (history.js)
 let marks; // 书签 (bookmarks.js)
@@ -164,6 +165,7 @@ function stateOf(ctx) {
     zoom: wc.getURL().startsWith('file:') ? null : Math.round(wc.getZoomFactor() * 100),
     url: shownUrl(wc.getURL()),
     starable: isWeb(wc.getURL()),
+    insecure: notSecure(wc.getURL()),
     starred: !!marks.find(wc.getURL()),
     tr: trShown(activeTab(ctx)),
     // 无痕、Tor 窗口里书签栏只放存好的图标 (data:): 网址的图标工具栏会直接去网站拿, 不经过无痕的 session 和 Tor
@@ -264,6 +266,28 @@ function layout(ctx) {
   if (dp?.shown) dp.view.setBounds(downloadsBox(ctx));
   const mp = ctx.panels.menu;
   if (mp?.shown) mp.view.setBounds(menuBox(ctx));
+  const np = ctx.panels.fullnote;
+  if (np?.shown) np.view.setBounds(noteBox(ctx));
+}
+
+// ---- 网页全屏: 上面正中间提示「按 Esc 退出全屏」, 几秒后收起 (像 Chrome; 不然坏网页能全屏画一个假的浏览器骗人) ----
+const NOTE_W = 300;
+const NOTE_H = 44;
+function noteBox(ctx) {
+  const [w] = ctx.win.getContentSize();
+  return { x: Math.round((w - NOTE_W) / 2), y: 24, width: NOTE_W, height: NOTE_H };
+}
+function showFullNote(ctx) {
+  const p = panelOf(ctx, 'fullnote');
+  showPanel(ctx, p, noteBox(ctx));
+  tellPanel(p, {});
+  clearTimeout(ctx.noteTimer);
+  ctx.noteTimer = setTimeout(() => hideFullNote(ctx), 4000);
+}
+function hideFullNote(ctx) {
+  clearTimeout(ctx.noteTimer);
+  const p = ctx.panels.fullnote;
+  if (p?.shown) hidePanel(p);
 }
 
 function go(ctx, text) {
@@ -326,11 +350,26 @@ function openFrom(ctx, tab, url, disposition) {
 }
 
 // 小窗口里再开窗口也照上面的规矩; 无痕窗口关了 (或一键删除) 它开的小窗口一起关
+// 小窗口的右键菜单: 打开它的窗口关了, 新标签开在别的平常窗口里; 一个平常窗口都没有就不弹
+function popupMenu(ctx, tab, pwc, params) {
+  let home = ctx;
+  if (ctx.win.isDestroyed()) {
+    home = (lastNormal && windows.has(lastNormal.win.webContents.id) && lastNormal) || [...windows.values()].reverse().find((c) => !c.private && !c.tor);
+    if (!home) return [];
+  }
+  return pageMenu(home, tab, params, pwc);
+}
 function watchPopup(ctx, tab, w) {
   ctx.popups ??= new Set();
   ctx.popups.add(w);
   w.on('closed', () => ctx.popups.delete(w));
   w.webContents.setWindowOpenHandler(({ url, disposition }) => openFrom(ctx, tab, url, disposition));
+  watchGesture(w.webContents);
+  // 右键: 跟标签里的一样 (分屏、加书签、翻译、拦截这个东西这些跟标签有关的不给)
+  w.webContents.on('context-menu', (_e, params) => {
+    const items = popupMenu(ctx, tab, w.webContents, params);
+    if (items.length) Menu.buildFromTemplate(items).popup({ window: w, frame: params.frame || undefined });
+  });
   w.webContents.on('did-create-window', (w2) => watchPopup(ctx, tab, w2));
 }
 
@@ -610,6 +649,7 @@ function wireTab(ctx, tab) {
   wc.on('did-frame-finish-load', (_e, isMain) => {
     if (!isMain && isPage(wc.getURL(), 'player.html')) watchPlayer(wc);
   });
+  watchGesture(wc);
   // 换了网页: 还没回答的权限询问算不允许
   wc.on('did-start-navigation', (e) => {
     if (e.isMainFrame && !e.isSameDocument && tab.permQ?.length) {
@@ -725,8 +765,8 @@ function wireTab(ctx, tab) {
   wc.on('did-create-window', (w) => watchPopup(ctx, tab, w));
 
   // 视频全屏时网页盖住整个窗口
-  wc.on('enter-html-full-screen', () => { tab.full = true; layout(ctx); send(ctx); });
-  wc.on('leave-html-full-screen', () => { tab.full = false; layout(ctx); send(ctx); });
+  wc.on('enter-html-full-screen', () => { tab.full = true; layout(ctx); send(ctx); showFullNote(ctx); });
+  wc.on('leave-html-full-screen', () => { tab.full = false; hideFullNote(ctx); layout(ctx); send(ctx); });
 
   wc.on('before-input-event', (e, input) => tabKeys(ctx, e, input));
 
@@ -801,8 +841,9 @@ function reviveOnCrash(wc, before = () => {}) {
 }
 
 // ---- 网页里点右键的菜单 (跟 Chrome 差不多: 点在链接、图片、选中的字、输入框上各有不同) ----
-function pageMenu(ctx, tab, p) {
-  const wc = tab.view.webContents;
+// popup: 网页弹出的小窗口里点的右键 (那个小窗口的网页); 新标签开在打开它的那个标签右边
+function pageMenu(ctx, tab, p, popup = null) {
+  const wc = popup || tab.view.webContents;
   const items = [];
   const sep = () => { if (items.length && items[items.length - 1].type !== 'separator') items.push({ type: 'separator' }); };
   const label = (t) => (mac ? t : t.replace(/&/g, '&&')); // Windows 菜单里 & 有别的意思
@@ -818,7 +859,7 @@ function pageMenu(ctx, tab, p) {
   const searchItem = () => ({ label: label(T.searchFor.replace('%e', engine.name).replace('%s', short)), click: () => addTab(ctx, engine.search + encodeURIComponent(text), { after: tab }) });
   const lookUp = () => (mac ? [{ label: label(T.lookUp.replace('%s', short)), click: () => wc.showDefinitionForSelection() }] : []);
   const speech = () => (mac ? [{ label: T.speech, submenu: [{ role: 'startSpeaking', label: T.startSpeaking }, { role: 'stopSpeaking', label: T.stopSpeaking }] }] : []);
-  const saveUrl = (u) => { dl.askWhere.add(u); wc.downloadURL(u); };
+  const saveUrl = (u) => dl.start(wc, u, { ask: true });
 
   // 拼错的字: 改成哪个、加进词典
   if (p.isEditable && p.misspelledWord) {
@@ -836,7 +877,7 @@ function pageMenu(ctx, tab, p) {
       { label: T.openLinkWindow, click: () => (ctx.tor ? openTor(link, { newWindow: true }) : createWindow({ url: link, priv: ctx.private })) },
       ...(ctx.private ? [] : [{ label: T.openLinkPrivate, click: () => openPrivate(link) }]),
       ...(ctx.tor ? [] : [{ label: T.openLinkTor, click: () => openTor(link) }]),
-      ...(tab.pinned ? [] : [{ label: T.openLinkSplit, click: () => splitWithUrl(ctx, tab, link) }]),
+      ...(tab.pinned || popup ? [] : [{ label: T.openLinkSplit, click: () => splitWithUrl(ctx, tab, link) }]),
     );
     sep();
     items.push(
@@ -922,12 +963,12 @@ function pageMenu(ctx, tab, p) {
       { label: T.reload, click: () => wc.reload() },
       { type: 'separator' },
     );
-    if (onWeb && tab === activeTab(ctx)) items.push({ label: T.bookmarkPage, click: () => commands.star(ctx) });
+    if (onWeb && !popup && tab === activeTab(ctx)) items.push({ label: T.bookmarkPage, click: () => commands.star(ctx) });
     if (onWeb) items.push({ label: T.savePage, click: () => savePageAs(ctx, wc) });
     items.push({ label: T.print, click: () => wc.print() });
     if (mac && onWeb) items.push({ role: 'shareMenu', label: T.share, sharingItem: { urls: [pageUrl] } });
     // 网页翻译: 「翻译成中文」或「显示原文」
-    const tr = trShown(tab);
+    const tr = popup ? null : trShown(tab);
     if (tr?.on) items.push({ type: 'separator' }, { label: T.showOriginal, click: () => stopTr(ctx, tab) });
     else if (tr?.show) {
       const to = trTarget(tab.tr.lang);
@@ -937,7 +978,7 @@ function pageMenu(ctx, tab, p) {
   // 最下面: 拦截这个东西 (像 Brave; 无痕窗口不记规则, 不给)、检查 (开发者工具, 只在网页上)
   if (onWeb) {
     sep();
-    if (!ctx.private && /^https?:/.test(wc.getURL())) items.push({ label: T.blockEl, click: () => pickElement(ctx, tab, p) });
+    if (!ctx.private && !popup && /^https?:/.test(wc.getURL())) items.push({ label: T.blockEl, click: () => pickElement(ctx, tab, p) });
     items.push({ label: T.inspect, click: () => wc.inspectElement(p.x, p.y) });
   }
   if (items[items.length - 1]?.type === 'separator') items.pop();
@@ -1016,6 +1057,7 @@ function panelOf(ctx, name) {
   wc.on('focus', () => {
     let back = null;
     if (name === 'pwlist') back = ctx.pwFor?.tab.view.webContents; // 账号列表永远不拿焦点, 光标留在登录框里
+    else if (name === 'fullnote') back = activeTab(ctx)?.view.webContents; // 全屏的提示: 点了焦点也还给网页, 不然 Esc 退不出
     else if (!p.focusOk && Date.now() - born < 2000) back = before;
     if (back && !back.isDestroyed()) back.focus();
   });
@@ -1187,7 +1229,9 @@ ipcMain.on('panel', (e, action, arg) => {
   const o = panelOwner.get(e.sender.id);
   if (!o || o.ctx.win.isDestroyed()) return;
   const { ctx, name } = o;
-  if (name === 'findbar') {
+  if (name === 'fullnote') {
+    if (action === 'hide') hideFullNote(ctx);
+  } else if (name === 'findbar') {
     if (action === 'text') findText(ctx, String(arg));
     else if (action === 'next') findStep(ctx, true);
     else if (action === 'prev') findStep(ctx, false);
@@ -2053,7 +2097,7 @@ function setupSession(ses, p, count = false) {
   ses.registerPreloadScript({ type: 'frame', filePath: path.join(__dirname, 'fp-preload.js') }); // 防指纹 (掺杂音)
   ses.registerPreloadScript({ type: 'service-worker', filePath: path.join(__dirname, 'fp-sw-preload.js') }); // service worker 里也掺
   fpServiceWorkers(ses);
-  dl.track(ses, downloadsChanged, { priv: ses !== session.defaultSession }); // 无痕、Tor 窗口的下载只列在那种窗口里
+  dl.track(ses, downloadsChanged, { priv: ses !== session.defaultSession, gate: dlGate }); // 无痕、Tor 窗口的下载只列在那种窗口里
   ses.setPermissionRequestHandler((wc, permission, cb, details) => {
     if (ALWAYS.has(permission)) return cb(true);
     const origin = originOf(details.requestingUrl || wc.getURL());
@@ -2078,6 +2122,36 @@ function setupSession(ses, p, count = false) {
     const origin = originOf(requestingOrigin || '');
     return !!kinds && !!origin && kinds.every((k) => p.get(origin, k) === 'allow');
   });
+}
+
+// ---- 网页一下子自动下载好几个文件: 像 Chrome, 第一个照下; 网页没被点过、没按过键又要下载就先问 (按网站记住) ----
+const dlLeft = new WeakMap(); // 网页 -> 还能不问就下几个 (没记 = 1)
+const GESTURE = new Set(['mouseDown', 'rawKeyDown', 'keyDown', 'touchStart']);
+function watchGesture(wc) {
+  wc.on('input-event', (_e, ev) => { if (GESTURE.has(ev.type)) dlLeft.delete(wc); });
+  // 自己从地址栏、书签打开的网页重新算; 网页自己跳的不算 (不然下一个、跳一下、再下一个)
+  wc.on('did-start-navigation', (e) => { if (e.isMainFrame && !e.isSameDocument && !e.initiator) dlLeft.delete(wc); });
+}
+function dlGate(_item, wc) {
+  if (!wc || wc.isDestroyed() || !isWeb(wc.getURL())) return 'allow';
+  const left = dlLeft.has(wc) ? dlLeft.get(wc) : 1;
+  if (left > 0) {
+    dlLeft.set(wc, left - 1);
+    return 'allow';
+  }
+  const origin = originOf(wc.getURL());
+  const p = permsOf.get(wc.session);
+  const v = origin && p ? p.get(origin, 'downloads') : 'block';
+  if (v === 'allow' || v === 'block') return v;
+  const where = tabOfWc(wc); // 网页开的小窗口里的不问, 不下
+  if (!where) return 'block';
+  const same = where.tab.permQ?.find((r) => r.dl && r.origin === origin); // 已经在问了: 一起等这一个回答
+  if (same) return same.dl;
+  let req;
+  const answer = new Promise((resolve) => { req = { origin, kinds: ['downloads'], cb: resolve, p }; });
+  req.dl = answer;
+  ask(where, req);
+  return answer;
 }
 
 function ask({ ctx, tab }, req) {
@@ -2374,6 +2448,19 @@ function openTr(ctx, rect) {
   tellPanel(p, trInfo(tab), true);
 }
 
+// 下载翻译文件走哪条路: Tor 窗口里走 Tor (不然 Mozilla 看得到这台电脑的地址), 别的窗口用平常的 (null)
+// 单独一个只在内存里的 session, 报知新自己的名字 (Mozilla 不给报 Chrome 的下载), 代理跟 Tor 窗口一样; tor 没连上就下不了, 不会绕过去直连
+let trTorNet = null;
+async function torFetch(u) {
+  if (!trTorNet) {
+    trTorNet = session.fromPartition('zhixin-translate-tor');
+    trTorNet.setUserAgent(`Zhixin/${app.getVersion()}`);
+  }
+  await trTorNet.setProxy(torProxy(await tor.portNow()));
+  return trTorNet.fetch(u);
+}
+const trFetchOf = (ctx) => (ctx.tor ? torFetch : null);
+
 async function startTr(ctx, tab, from, to) {
   if (!translator || !tab) return;
   if (!translator.can(from, to)) {
@@ -2400,7 +2487,7 @@ async function startTr(ctx, tab, from, to) {
       last = f;
       tab.tr.busy = f;
       updateTrPanel(ctx);
-    });
+    }, trFetchOf(ctx) || undefined);
     if (!tab.tr.on || tab.tr.to !== to || tab.tr.from !== from || wc.isDestroyed()) return;
     tab.tr.busy = null;
     wc.send('tr-start', { from, to });
@@ -3313,9 +3400,9 @@ app.whenReady().then(() => {
     require('./dev-shot.js')(SHOT, ctx, {
       go: (t) => go(ctx, t), commands, addTab, selectTab, closeTab, pageOf,
       splitTab, unsplit, swapSides, pinTab, reopenClosed, createWindow, windows, closed,
-      pageMenu, openFind, toggleDownloads, dl, activeTab,
+      pageMenu, popupMenu, openFind, toggleDownloads, dl, activeTab,
       hist: () => hist, marks: () => marks, chromeOpts, danger, translator: () => translator, startTr, stopTr, openTr, sessionData, restoreSession, saveSessionNow, panels: (c) => c.panels, bookmarksChanged,
-      adblock, perms: () => perms, fp: () => fp, elb: () => elb, pickElement, unblockEls, siteInfo, tor: () => tor, setTorTest: (fn) => { torTest = fn; }, openTor, torSes: () => torSes, openPrivate, privateSes: () => privateSes, pwds: () => pwds, consent, fire,
+      adblock, perms: () => perms, fp: () => fp, elb: () => elb, pickElement, unblockEls, siteInfo, tor: () => tor, setTorTest: (fn) => { torTest = fn; }, trFetchOf, openTor, torSes: () => torSes, openPrivate, privateSes: () => privateSes, pwds: () => pwds, consent, fire,
       isDefault, duck: () => duck, favs: () => favs, stats: () => stats, favsChanged, adblockReady: () => adblock.ready(),
       turtle: () => turtle, stateOf, wenguSes: () => wenguSes, searchEngine, suggestRows, mainMenuItems, mainMenu, closeMenu, mediaAction, duplicateTab, closeMany, openDuckAi, duckQuery, duckAsked,
     });

@@ -88,13 +88,13 @@ function createTranslator({ dir, fetch, fork, os, now = Date.now }) {
     listAt = Number(d.at) || 0;
   } catch {}
 
-  // 模型清单 (存着的太旧了或者还没有, 就从网上拿)
-  async function list() {
+  // 模型清单 (存着的太旧了或者还没有, 就从网上拿); get: 用哪条路下载 (Tor 窗口里走 Tor), 不给就用平常的
+  async function list(get = fetch) {
     if (Object.keys(models).length && now() - listAt < LIST_AGE) return models;
     if (!listing) {
       listing = (async () => {
         try {
-          const r = await fetch(SETTINGS);
+          const r = await get(SETTINGS);
           if (!r.ok) throw new Error('list');
           const records = (await r.json())?.data;
           const picked = pickModels(records, os);
@@ -118,13 +118,13 @@ function createTranslator({ dir, fetch, fork, os, now = Date.now }) {
   const have = (f) => fs.existsSync(fileOf(f.hash));
 
   // 下载还没有的文件 (对过指纹才留下); progress(已下载, 一共)
-  async function download(files, progress) {
+  async function download(files, progress, get = fetch) {
     const need = files.filter((f) => !have(f));
     const total = need.reduce((n, f) => n + (f.size || 0), 0);
     let done = 0;
     fs.mkdirSync(dir, { recursive: true });
     for (const f of need) {
-      const r = await fetch(f.url);
+      const r = await get(f.url);
       if (!r.ok || !r.body) throw new Error('download');
       const hash = crypto.createHash('sha256');
       const tmp = fileOf(f.hash) + '.part';
@@ -221,11 +221,11 @@ function createTranslator({ dir, fetch, fork, os, now = Date.now }) {
     languages: () => languages(models),
     can: (from, to) => !!route(models, from, to),
     // 准备好 from → to (下载、开引擎); progress(已下载, 一共)
-    async prepare(from, to, progress) {
-      await list();
+    async prepare(from, to, progress, get = fetch) {
+      await list(get);
       const chain = route(models, from, to);
       if (!chain) throw new Error('unsupported');
-      await download([WASM, ...chain.flatMap((m) => Object.values(m.files))], progress);
+      await download([WASM, ...chain.flatMap((m) => Object.values(m.files))], progress, get);
       await startEngine(`${from}>${to}`, chain);
     },
     // 都下载好了吗 (没下载好的要先说「正在下载」)

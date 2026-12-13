@@ -315,9 +315,10 @@ browser.onState((s) => {
   zoomBtn.textContent = `${s.zoom}%`;
   starBtn.hidden = !s.starable;
   siteBtn.hidden = !s.starable;
+  insecureTag.hidden = !s.insecure;
   trBtn.hidden = !s.tr;
   trBtn.classList.toggle('on', !!s.tr?.on);
-  addr.style.paddingLeft = s.starable ? '36px' : '';
+  addr.style.paddingLeft = s.starable ? `${siteBtn.offsetWidth + 10}px` : '';
   starBtn.classList.toggle('on', !!s.starred);
   starBtn.title = s.starred ? T.editBookmark : T.bookmarkPage.replace('…', '');
   addr.style.paddingRight = `${addrEnd.offsetWidth + 12}px`;
@@ -333,6 +334,8 @@ trBtn.addEventListener('click', () => browser.ui('tr', rectOf(trBtn)));
 // ---- 地址栏左边的「网站设置」: 拦不拦广告、记过的权限 ----
 const siteBtn = document.getElementById('site');
 siteBtn.title = T.siteSettings;
+const insecureTag = document.getElementById('insecure');
+insecureTag.textContent = T.notSecure;
 siteBtn.addEventListener('click', () => browser.ui('site', rectOf(siteBtn)));
 const fireBtn = document.getElementById('fire');
 fireBtn.title = T.fire;
