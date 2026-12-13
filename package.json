@@ -1,7 +1,7 @@
 {
   "name": "zhixin",
   "productName": "Zhixin",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "main": "src/main.js",
   "scripts": {
@@ -30,6 +30,9 @@
       "node_modules/@duckduckgo/autoconsent/dist/autoconsent.cjs.js",
       "node_modules/@duckduckgo/autoconsent/rules/compact-rules.json"
     ],
+    "asarUnpack": [
+      "src/ui/**"
+    ],
     "extraResources": [
       {
         "from": "wengu-web/web",
@@ -38,6 +41,15 @@
     ],
     "directories": {
       "output": "dist.noindex"
+    },
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "grantFileProtocolExtraPrivileges": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true,
+      "resetAdHocDarwinSignature": true
     },
     "mac": {
       "target": "dir",

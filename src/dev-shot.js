@@ -83,6 +83,102 @@ module.exports = async function shoot(dir, ctx, f) {
   win.on('close', () => console.log('窗口被关了'));
   app.on('before-quit', () => console.log('程序要退出'));
 
+  // BROWSER_SHOT_MONKEY=1: 在真的网页上乱点一通 (只点网页里的链接、滚动、前进后退、开关标签、分屏、找字、放大、右键菜单),
+  // 不填表、不点按钮; 看主程序有没有出错。BROWSER_SHOT_MONKEY_N 是一共做几步 (默认 150)
+  if (process.env.BROWSER_SHOT_MONKEY) {
+    const errs = [];
+    process.on('uncaughtException', (e) => errs.push('主程序出错: ' + (e?.stack || e).toString().slice(0, 300)));
+    process.on('unhandledRejection', (e) => errs.push('主程序没接住的错: ' + String(e?.stack || e).slice(0, 300)));
+    const SITES = ['https://en.wikipedia.org/wiki/Turtle', 'https://zh.wikipedia.org/wiki/龜', 'https://developer.mozilla.org/en-US/docs/Web/HTML',
+      'https://github.com/electron/electron', 'https://www.bbc.com/news', 'https://news.ycombinator.com/', 'https://www.gutenberg.org/',
+      'https://www.npr.org/', 'https://www.nasa.gov/', 'https://stackoverflow.com/questions'];
+    let seed = Number(process.env.BROWSER_SHOT_MONKEY_SEED) || Date.now() % 100000;
+    const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+    const pick = (a) => a[Math.floor(rnd() * a.length)];
+    console.log('乱点开始, 种子', seed);
+    const live = () => ctx.tabs.filter((t) => !t.view.webContents.isDestroyed());
+    const tab = () => f.activeTab(ctx);
+    const wcNow = () => tab().view.webContents;
+    // 网页里挑一个看得见的、同一个网站的链接点 (不点按钮、不填表)
+    const clickLink = `(() => {
+      const as = [...document.querySelectorAll('a[href]')].filter((a) => {
+        const r = a.getBoundingClientRect();
+        if (r.width < 4 || r.height < 4 || r.bottom < 0 || r.top > innerHeight) return false;
+        try { const u = new URL(a.href); return u.protocol.startsWith('http') && u.host === location.host && !/logout|signout|login|signin|delete|download/i.test(u.href); } catch { return false; }
+      });
+      if (!as.length) return null;
+      const a = as[Math.floor(Math.random() * as.length)];
+      const r = a.getBoundingClientRect();
+      return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2), a.href];
+    })()`;
+    const steps = {
+      async open() { f.go(pick(SITES)); },
+      async link() {
+        const r = await wcNow().executeJavaScript(clickLink).catch(() => null);
+        if (!r) return;
+        const w = wcNow();
+        const z = w.getZoomFactor();
+        const button = rnd() < 0.15 ? 'middle' : 'left'; // 中键 = 开成新标签
+        w.sendInputEvent({ type: 'mouseDown', x: Math.round(r[0] * z), y: Math.round(r[1] * z), button, clickCount: 1 });
+        w.sendInputEvent({ type: 'mouseUp', x: Math.round(r[0] * z), y: Math.round(r[1] * z), button, clickCount: 1 });
+      },
+      async scroll() { wcNow().sendInputEvent({ type: 'mouseWheel', x: 300, y: 300, deltaX: 0, deltaY: -Math.round(rnd() * 2000) }); },
+      async back() { f.commands.back(ctx); },
+      async fwd() { f.commands.fwd(ctx); },
+      async reload() { f.commands.reload(ctx); },
+      async newTab() { f.addTab(ctx, rnd() < 0.5 ? undefined : pick(SITES)); },
+      async closeTab() { if (ctx.tabs.length > 1) f.closeTab(ctx, ctx.active); },
+      async switchTab() { f.selectTab(ctx, pick(ctx.tabs).id); },
+      async reopen() { f.reopenClosed(); },
+      async split() { const t = tab(); if (t.pair) f.unsplit(ctx, t); else if (!t.pinned) f.splitTab(ctx, pick(ctx.tabs)); },
+      async swap() { if (tab().pair) f.swapSides(ctx, tab()); },
+      async pin() { const t = pick(ctx.tabs); f.pinTab(ctx, t, !t.pinned); },
+      async dup() { f.duplicateTab(ctx, tab()); },
+      async find() { f.openFind(ctx); },
+      async zoom() { f.commands[pick(['zoomIn', 'zoomOut', 'actualSize'])](ctx); },
+      async menu() {
+        const link = rnd() < 0.5 ? await wcNow().executeJavaScript(clickLink).catch(() => null) : null;
+        f.pageMenu(ctx, tab(), { x: 100, y: 100, linkURL: link ? link[2] : '', linkText: link ? 'x' : '', srcURL: '', mediaType: 'none', mediaFlags: {}, isEditable: false,
+          selectionText: rnd() < 0.5 ? 'turtle' : '', misspelledWord: '', dictionarySuggestions: [], frame: null, inputFieldType: 'none',
+          editFlags: { canUndo: false, canRedo: false, canCut: true, canCopy: true, canPaste: true, canDelete: true, canSelectAll: true } });
+      },
+      async mainMenu() { f.mainMenuItems(ctx, null); },
+      async stop() { f.commands.stop(ctx); },
+      async home() { f.commands.home(ctx); },
+      async history() { f.commands.history(ctx); },
+    };
+    const weights = { open: 6, link: 18, scroll: 8, back: 6, fwd: 3, reload: 2, newTab: 4, closeTab: 4, switchTab: 4, reopen: 2, split: 3, swap: 1, pin: 1, dup: 1, find: 1, zoom: 2, menu: 3, mainMenu: 1, stop: 1, home: 1, history: 1 };
+    const bag = Object.entries(weights).flatMap(([k, n]) => Array(n).fill(k));
+    try {
+      win.showInactive();
+      const N = Number(process.env.BROWSER_SHOT_MONKEY_N) || 150;
+      for (let i = 1; i <= N; i++) {
+        const name = pick(bag);
+        try {
+          await steps[name]();
+        } catch (e) {
+          errs.push(`第 ${i} 步 ${name} 出错: ${String(e?.stack || e).slice(0, 300)}`);
+        }
+        await wait(300 + Math.round(rnd() * 1200));
+        if (i % 10 === 0) {
+          for (let k = 0; k < 40 && ctx.tabs.some((t) => t.view.webContents.isLoading()); k++) await wait(250);
+          const st = f.stateOf(ctx);
+          const bad = ctx.tabs.length < 1 || !ctx.tabs.some((t) => t.id === ctx.active) || ctx.tabs.some((t) => t.pair && !ctx.tabs.find((x) => x.id === t.pair));
+          if (bad) errs.push(`第 ${i} 步以后标签乱了: ${JSON.stringify(ctx.tabs.map((t) => [t.id, t.pair || 0, t.pinned ? 1 : 0]))} 选中 ${ctx.active}`);
+          console.log(`第 ${i} 步 ${ctx.tabs.length} 个标签 地址栏 ${String(st.url).slice(0, 80)}`);
+        }
+        if (ctx.win.isDestroyed()) { errs.push('窗口没了'); break; }
+      }
+      await cap('monkey-end.png');
+    } catch (e) {
+      errs.push('测试出错 ' + String(e?.stack || e));
+    }
+    for (const e of errs) console.log('错!', e);
+    console.log(errs.length ? `有 ${errs.length} 处出错` : '全部对');
+    app.quit();
+    return;
+  }
+
   // BROWSER_SHOT_URL=网址: 用真的拦截名单打开一个真的网页, 每 5 秒看一次视频在不在放、拦了哪些请求 (查 YouTube 黑屏用), 别的检查都不跑
   if (process.env.BROWSER_SHOT_URL) {
     try {
@@ -1032,6 +1128,11 @@ module.exports = async function shoot(dir, ctx, f) {
     const [d0] = f.dl.items();
     check('下载完了, 文件在下载文件夹里', d0.state === 'completed' && d0.name === '测试文件.bin'
       && fs.statSync(path.join(dir, 'downloads', '测试文件.bin')).size === big.length, JSON.stringify(d0));
+    if (process.platform === 'darwin') {
+      let qtn = '';
+      try { qtn = execFileSync('/usr/bin/xattr', ['-p', 'com.apple.quarantine', path.join(dir, 'downloads', '测试文件.bin')], { encoding: 'utf8' }).trim(); } catch {}
+      check('下载的文件打上了「从网上下载的」记号 (打开下载的程序时系统先检查)', /^0081;[0-9a-f]+;Zhixin;/.test(qtn), qtn);
+    }
     await wait(400);
     await cap('3f-downloaded.png');
     cur.view.webContents.downloadURL(durl);
@@ -1685,6 +1786,33 @@ module.exports = async function shoot(dir, ctx, f) {
     check('在网站设置里把摄像头改成允许', f.perms().get(origin, 'camera') === 'allow');
     hidePanelOf('site');
 
+    // ---- 网页开的小窗口 (登录那种): 只许网页、空白页; 小窗口里再开的照样管 ----
+    {
+      const { BrowserWindow } = require('electron');
+      const wins = () => BrowserWindow.getAllWindows().length;
+      const n0 = wins();
+      const was = activeTabOf();
+      await pjs(`window.open('${base}/second', 'zxpop', 'popup,width=420,height=320'); 0`);
+      for (let i = 0; i < 30 && wins() === n0; i++) await wait(100);
+      const pop = [...(ctx.popups || [])][0];
+      check('网页开的登录小窗口照开', wins() === n0 + 1 && !!pop && !pop.isDestroyed(), `${wins() - n0}`);
+      if (pop) {
+        for (let i = 0; i < 30 && (pop.webContents.isLoading() || pop.webContents.getURL() !== `${base}/second`); i++) await wait(100);
+        const tn = ctx.tabs.length;
+        await pop.webContents.executeJavaScript(`window.open('${base}/third'); window.open('file:///etc/hosts', 'f', 'popup'); 0`, true);
+        await wait(700);
+        await settle();
+        const third = ctx.tabs.find((t) => urlOf(t) === `${base}/third`);
+        check('小窗口里开的新标签开在原来的窗口里, 本机文件不开', ctx.tabs.length === tn + 1 && !!third && wins() === n0 + 1, `${ctx.tabs.length - tn} ${wins() - n0}`);
+        if (third) f.closeTab(ctx, third.id);
+        pop.close();
+        for (let i = 0; i < 20 && ctx.popups.size; i++) await wait(100);
+        check('小窗口关了就不记着', ctx.popups.size === 0 && wins() === n0);
+        f.selectTab(ctx, was.id);
+        await settle();
+      }
+    }
+
     // ---- 无痕窗口 ----
     check('文件菜单里有新建无痕窗口 Cmd+Shift+N', Menu.getApplicationMenu().items.flatMap((x) => x.submenu?.items || [])
       .some((i) => i.label === T.newPrivate && i.accelerator === 'CmdOrCtrl+Shift+N'));
@@ -1703,6 +1831,22 @@ module.exports = async function shoot(dir, ctx, f) {
       `document.body.classList.contains('private') && !document.getElementById('private-mark').hidden`));
     adSt = await adState(privTab);
     check('无痕窗口里也拦广告', !adSt.ad && adSt.fine && adSt.banner === 'none', JSON.stringify(adSt));
+    {
+      // 无痕窗口里关掉这个网站的拦截: 只管这个无痕窗口, 不记进平常的 (不写进 adblock.json)
+      await privCtx.win.webContents.executeJavaScript(`document.getElementById('site').click()`);
+      await wait(900);
+      const sp = f.panels(privCtx).site;
+      await sp.view.webContents.executeJavaScript(`document.querySelector('.opt .switch').click()`);
+      await settle(privCtx);
+      const st = await adState(privTab);
+      check('无痕窗口里关掉拦截: 这个窗口里不拦了, 平常的照样拦、不记下来', f.adblock.isPaused(base, privCtx.ses) && !f.adblock.isPaused(base) && st.ad
+        && !(() => { try { return JSON.parse(fs.readFileSync(path.join(dir, 'profile', 'adblock.json'), 'utf8')).paused || []; } catch { return []; } })().includes('127.0.0.1'), JSON.stringify(st));
+      await sp.view.webContents.executeJavaScript(`document.querySelector('.opt .switch').click()`);
+      await settle(privCtx);
+      sp.view.webContents.executeJavaScript('window.blur()');
+      await wait(300);
+      check('无痕窗口里再打开拦截', !f.adblock.isPaused(base, privCtx.ses) && !(await adState(privTab)).ad);
+    }
     check('无痕窗口看不到平常的 cookie', (await pjs('document.cookie', privTab)) === '');
     await pjs(`document.cookie = 'secret=2; path=/'`, privTab);
     check('平常的窗口看不到无痕的 cookie', (await pjs('document.cookie')).includes('plain=1') && !(await pjs('document.cookie')).includes('secret'));
@@ -1728,6 +1872,15 @@ module.exports = async function shoot(dir, ctx, f) {
     await privCtx.panels.perm.view.webContents.executeJavaScript(`document.getElementById('allow').click()`);
     await wait(400);
     check('无痕窗口里允许的不记进平常的', f.perms().get(origin, 'notifications') === 'allow' && (await pjs('window.note', privTab)) === 'granted');
+    await pjs(`window.open('${base}/second', 'zxpop', 'popup,width=420,height=320'); 0`, privTab);
+    for (let i = 0; i < 30 && !privCtx.popups?.size; i++) await wait(100);
+    const privPop = [...(privCtx.popups || [])][0];
+    // 无痕窗口里下载: 只列在无痕窗口里, 平常窗口的下载列表看不到
+    const dlN = f.dl.items().length;
+    privTab.view.webContents.downloadURL('data:application/octet-stream;base64,aGk=');
+    for (let i = 0; i < 30 && !f.dl.items(privCtx.ses).some((d) => d.state === 'completed'); i++) await wait(100);
+    check('无痕窗口里下的只列在无痕窗口里', f.dl.items(privCtx.ses).length === 1 && f.dl.items().length === dlN && f.dl.summary().count === dlN,
+      `${f.dl.items(privCtx.ses).length} ${f.dl.items().length - dlN}`);
     f.addTab(privCtx, `${base}/third`);
     await settle(privCtx);
     f.closeTab(privCtx, privCtx.active);
@@ -1735,6 +1888,8 @@ module.exports = async function shoot(dir, ctx, f) {
     privCtx.win.close();
     await wait(800);
     check('无痕窗口关了也不进找回列表, 东西清掉了', f.closed.length === closedP && !f.privateSes() && f.windows.size === 1);
+    check('无痕窗口关了, 它的网页开的小窗口也一起关了', !!privPop && privPop.isDestroyed());
+    check('无痕窗口关了, 那边的下载从列表里拿掉', !f.dl.items(privCtx.ses).length && f.dl.items().length === dlN);
     f.openPrivate(`${base}/again`);
     await wait(300);
     const privCtx2 = [...f.windows.values()].find((c) => c.private);
@@ -1915,6 +2070,7 @@ module.exports = async function shoot(dir, ctx, f) {
         && !document.getElementById('private-mark').hidden && document.getElementById('private-mark').title === ${JSON.stringify(T.torWin)}`));
       check('Tor 窗口: 网页只走 tor 的代理, 视频通话那套 (WebRTC) 不绕过去', (await f.torSes().resolveProxy('https://example.com/')).startsWith('SOCKS5 127.0.0.1:')
         && (await f.torSes().resolveProxy('http://127.0.0.1/')).startsWith('SOCKS5') && tt().view.webContents.getWebRTCIPHandlingPolicy() === 'disable_non_proxied_udp');
+      check('网页里写的「先查网站名字」不理 (不然 Tor 窗口里也在本机查, 平常的 DNS 看得到)', app.commandLine.getSwitchValue('blink-settings').split(',').includes('dnsPrefetchingEnabled=false'));
       check('平常的窗口不走 tor', (await require('electron').session.defaultSession.resolveProxy('https://example.com/')) === 'DIRECT');
       await cap('tor-failed.png', tc);
       // 点重试 (这回假的 tor 能连上): 连上了换成要打开的网页, 连接页不留在后退记录里
@@ -1936,6 +2092,21 @@ module.exports = async function shoot(dir, ctx, f) {
       const t2 = f.addTab(tc, `${base}/x`);
       await settle(tc);
       check('Tor 窗口的新标签也走 tor (本机地址也是)', urlOf(t2) === `${base}/x` && seen().slice(n0).includes(`127.0.0.1:${sitePort}`), JSON.stringify(seen().slice(n0)));
+      {
+        // 网页开小窗口: Tor 窗口里开成标签 (标签一开就管住了视频通话那套), 不开真的小窗口
+        const { BrowserWindow } = require('electron');
+        const nw = BrowserWindow.getAllWindows().length;
+        const nt = tc.tabs.length;
+        await t2.view.webContents.executeJavaScript(`window.open('${base}/z', 'zx', 'popup,width=400,height=300'); 0`, true);
+        for (let i = 0; i < 30 && tc.tabs.length === nt; i++) await wait(100);
+        await settle(tc);
+        const pt = tc.tabs.find((t) => t.view.webContents.getURL() === `${base}/z`);
+        check('Tor 窗口里网页开的小窗口开成标签, 视频通话那套也管住了', BrowserWindow.getAllWindows().length === nw && tc.tabs.length === nt + 1 && !!pt
+          && pt.view.webContents.getWebRTCIPHandlingPolicy() === 'disable_non_proxied_udp', `${BrowserWindow.getAllWindows().length - nw} ${tc.tabs.length - nt}`);
+        if (pt) f.closeTab(tc, pt.id);
+        f.selectTab(tc, t2.id);
+        await settle(tc);
+      }
       check('Tor 窗口不记历史记录', !f.hist().all().some((h) => h.url.includes('zxtest.onion')));
       // 菜单: ☰ 和右键链接
       check('☰ 菜单有「新建 Tor 窗口」', f.mainMenuItems(ctx, null).some((i) => i.label === T.newTor));
@@ -2705,6 +2876,15 @@ out.onclick = () => postMessage({ removeUserData: true }, location.origin);
       await settle();
       check('双击的网页文件在新标签里开', ctx.tabs.length === n0 + 2 && urlNow() === require('node:url').pathToFileURL(local).href
         && f.pageOf(ctx).getTitle() === '本机网页');
+      {
+        // 本机的网页文件开小窗口、开新标签去打开知新自己的页面 (像密码页): 都不开
+        const { BrowserWindow } = require('electron');
+        const nw = BrowserWindow.getAllWindows().length;
+        const pwUrl = require('node:url').pathToFileURL(path.join(__dirname, 'ui', 'passwords.html')).href;
+        await f.pageOf(ctx).executeJavaScript(`window.open(${JSON.stringify(pwUrl)}, 'pw', 'popup,width=400,height=300'); window.open(${JSON.stringify(pwUrl)}); 0`, true);
+        await wait(700);
+        check('本机的网页文件打不开知新自己的页面 (像密码页)', BrowserWindow.getAllWindows().length === nw && ctx.tabs.length === n0 + 2, `${BrowserWindow.getAllWindows().length - nw} ${ctx.tabs.length - n0}`);
+      }
       app.emit('second-instance', ev, ['/x/Zhixin.exe', '--some-switch', pb + '/second', local, 'no.html', '/not/there.html']);
       await settle();
       check('Windows 上再开一次带着网址: 交给开着的这个', ctx.tabs.length === n0 + 4

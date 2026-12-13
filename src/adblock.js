@@ -31,8 +31,14 @@ const hostOf = (url) => {
   }
 };
 const paused = () => pausedStore.data.paused;
-const isPaused = (url) => paused().includes(hostOf(url));
-const pagePaused = (wc) => !!wc && !wc.isDestroyed() && isPaused(wc.getURL());
+// 无痕、Tor 窗口里改的「这个网站拦不拦」只记在内存里 (session -> Map(主机名 -> 不拦吗)), 窗口全关了就没了, 不写进 adblock.json
+const overlay = new WeakMap();
+const isPaused = (url, ses) => {
+  const h = hostOf(url);
+  const o = ses && overlay.get(ses);
+  return o && o.has(h) ? o.get(h) : paused().includes(h);
+};
+const pagePaused = (wc) => !!wc && !wc.isDestroyed() && isPaused(wc.getURL(), wc.session);
 
 // 每个 session (平常的、无痕窗口的) 都接上; onBlocked: 名单拦下一个请求时叫一下 (数拦了多少个)
 function attach(session, { onBlocked } = {}) {
@@ -52,7 +58,7 @@ function attach(session, { onBlocked } = {}) {
   });
   session.webRequest.onHeadersReceived({ urls: ['<all_urls>'] }, (d, cb) => {
     if (!blocker || (d.resourceType !== 'mainFrame' && d.resourceType !== 'subFrame')) return cb({});
-    if (isPaused(d.resourceType === 'mainFrame' ? d.url : d.webContents?.getURL() || '')) return cb({});
+    if (isPaused(d.resourceType === 'mainFrame' ? d.url : d.webContents?.getURL() || '', session)) return cb({});
     blocker.onHeadersReceived(d, cb);
   });
   session.registerPreloadScript({ type: 'frame', filePath: PRELOAD }); // 把网页上广告的位置藏起来
@@ -63,7 +69,7 @@ function attach(session, { onBlocked } = {}) {
 function scriptsFor(wc, frame, url) {
   if (!blocker || !/^https?:/i.test(url)) return [];
   const top = !frame || !wc || frame === wc.mainFrame ? url : wc.getURL();
-  if (isPaused(top)) return [];
+  if (isPaused(top, wc?.session)) return [];
   const { hostname = '', domain = '' } = parse(url);
   const { active, scripts } = blocker.getCosmeticsFilters({
     url, hostname, domain: domain || '',
@@ -140,9 +146,15 @@ module.exports = {
   ready: () => !!blocker,
   scriptsFor,
   isPaused,
-  setPaused(url, on) {
+  // ses: 无痕、Tor 窗口的 session (只记在内存里); 平常的窗口不给
+  setPaused(url, on, ses = null) {
     const h = hostOf(url);
     if (!h) return;
+    if (ses) {
+      if (!overlay.has(ses)) overlay.set(ses, new Map());
+      overlay.get(ses).set(h, !!on);
+      return;
+    }
     const list = paused().filter((x) => x !== h);
     if (on) list.push(h);
     pausedStore.data.paused = list;

@@ -40,7 +40,9 @@ const BM_H = 30; // 书签栏的高度, 跟 toolbar.css 一致
 const GAP = 6; // 分屏时中间那条能拖的缝
 const EDGE = 2; // 分屏时每个网页四周留的边 (正在用的那边画成蓝色)
 const MIN = 220; // 分屏时一边最窄多宽
-const UI = path.join(__dirname, 'ui');
+// 自己的页面 (file://) 放在压缩包外面 (package.json 的 asarUnpack): 关了 file:// 的额外权限以后 (见 electronFuses),
+// 内核自己读文件, 不认程序的压缩包 app.asar
+const UI = path.join(__dirname, 'ui').replace(/app\.asar(?=[\\/])/, 'app.asar.unpacked');
 const HOME_URL = pathToFileURL(path.join(UI, 'home.html')).href;
 const mac = process.platform === 'darwin';
 const SHOT = process.env.BROWSER_SHOT; // 测试截图用, 见 dev-shot.js
@@ -67,9 +69,17 @@ if (SHOT) {
   if (process.platform === 'darwin') app.setActivationPolicy('prohibited');
 }
 
+// 打包好的程序不认「远程调试」开关: 不然本机别的程序能带着这个开关打开知新, 从外面操纵它、拿走登录和存的密码
+// (Chrome 136 起对平常的资料夹也不认了)
+if (app.isPackaged) for (const s of ['remote-debugging-port', 'remote-debugging-pipe']) app.commandLine.removeSwitch(s);
+
 // 挡第三方 Cookie: 在 A 网站上时, 嵌在里面的别家 (广告、统计) 不能存、不能读它自己的 Cookie, 就没法跨网站认出你。
 // Safari、Brave 都是这样; 用的是 Chromium 自己的开关 (Chrome 原来打算默认挡, 后来没挡, 留下了这个开关)。
 app.commandLine.appendSwitch('test-third-party-cookie-phaseout');
+
+// 网页里写的「先查一下这个网站名字」(<link rel=dns-prefetch>) 不理: 内核不管窗口走不走代理, 都在本机直接查,
+// Tor 窗口里也会让平常的 DNS 看到网页提到的网站名字。只能对所有窗口一起关 (Firefox 在加密的网页上本来也不理), 网页慢不了多少
+app.commandLine.appendSwitch('blink-settings', 'dnsPrefetchingEnabled=false');
 
 // 网站看到的名字跟 Chrome 一样 (去掉 Electron 和程序名), 不然有的网站不让用
 app.userAgentFallback = app.userAgentFallback
@@ -156,7 +166,8 @@ function stateOf(ctx) {
     starable: isWeb(wc.getURL()),
     starred: !!marks.find(wc.getURL()),
     tr: trShown(activeTab(ctx)),
-    bm: bmShown() ? marks.children().map(({ id, title, icon, folder }) => ({ id, title, icon, folder: !!folder })) : null,
+    // 无痕、Tor 窗口里书签栏只放存好的图标 (data:): 网址的图标工具栏会直接去网站拿, 不经过无痕的 session 和 Tor
+    bm: bmShown() ? marks.children().map(({ id, title, icon, folder }) => ({ id, title, icon: ctx.private && !/^data:/i.test(icon || '') ? null : icon, folder: !!folder })) : null,
     loading: wc.isLoading(),
     back: wc.navigationHistory.canGoBack(),
     fwd: wc.navigationHistory.canGoForward(),
@@ -302,6 +313,25 @@ function openWengu(ctx, from = null) {
   if (open) selectTab(ctx, open.id);
   else if (from || (isPage(cur.view.webContents.getURL(), 'home.html') && !cur.view.webContents.navigationHistory.canGoBack())) swapTab(ctx, cur, wengu.HOME);
   else addTab(ctx, wengu.HOME, { after: cur });
+}
+
+// 网页要开新窗口: 登录那种小窗口照开 (只许网页、网页自己生成的 blob:、空白页; 本机文件、知新自己的页面不行), 别的开成新标签 (放在开它的标签右边)。
+// Tor 窗口里小窗口也开成标签: 标签一开就管住了视频通话那套 (WebRTC), 小窗口来不及, 会露出真的 IP
+function openFrom(ctx, tab, url, disposition) {
+  if (disposition === 'new-window' && !ctx.tor && (/^(https?|blob):/i.test(url) || url === 'about:blank')) {
+    return { action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true, ...(SHOT ? { show: false } : {}) } }; // 测试时不弹到用户屏幕上
+  }
+  if (/^https?:/i.test(url)) addTab(ctx, url, { background: disposition === 'background-tab', after: tab });
+  return { action: 'deny' };
+}
+
+// 小窗口里再开窗口也照上面的规矩; 无痕窗口关了 (或一键删除) 它开的小窗口一起关
+function watchPopup(ctx, tab, w) {
+  ctx.popups ??= new Set();
+  ctx.popups.add(w);
+  w.on('closed', () => ctx.popups.delete(w));
+  w.webContents.setWindowOpenHandler(({ url, disposition }) => openFrom(ctx, tab, url, disposition));
+  w.webContents.on('did-create-window', (w2) => watchPopup(ctx, tab, w2));
 }
 
 // 开新标签: 默认放最后; after 给了就放它右边; at 给了就放第几个; restore 是找回关掉的标签时的记录
@@ -690,12 +720,9 @@ function wireTab(ctx, tab) {
       if (isWeb(url) || (tab.wengu && wengu.isWengu(url))) addTab(ctx, url, { background: disposition === 'background-tab', after: tab });
       return { action: 'deny' };
     }
-    if (disposition === 'new-window') {
-      return { action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true } };
-    }
-    if (/^https?:/i.test(url)) addTab(ctx, url, { background: disposition === 'background-tab', after: tab });
-    return { action: 'deny' };
+    return openFrom(ctx, tab, url, disposition);
   });
+  wc.on('did-create-window', (w) => watchPopup(ctx, tab, w));
 
   // 视频全屏时网页盖住整个窗口
   wc.on('enter-html-full-screen', () => { tab.full = true; layout(ctx); send(ctx); });
@@ -1127,6 +1154,8 @@ function downloadsBox(ctx) {
   return { x: Math.max(8, right - DL_W), y: BAR - 4, width: DL_W, height: Math.max(56, Math.min(480, p?.height || 120)) };
 }
 
+const dlGroup = (ctx) => (ctx.private ? ctx.ses : null); // 无痕、Tor 窗口只看自己的下载
+
 function toggleDownloads(ctx, right) {
   const p = panelOf(ctx, 'downloads');
   // 点按钮时列表正开着: 那一下先让列表收起来了 (blur), 别又马上打开
@@ -1136,7 +1165,7 @@ function toggleDownloads(ctx, right) {
   }
   if (right) ctx.dlRight = right;
   showPanel(ctx, p, downloadsBox(ctx));
-  tellPanel(p, { items: dl.items() }, true);
+  tellPanel(p, { items: dl.items(dlGroup(ctx)) }, true);
 }
 
 // 下载有变化: 告诉每个窗口的下载按钮和下载列表 (变得太快时最多 0.2 秒一次)
@@ -1145,13 +1174,11 @@ function downloadsChanged() {
   if (dlTimer) return;
   dlTimer = setTimeout(() => {
     dlTimer = null;
-    const sum = dl.summary();
-    const items = dl.items();
     for (const ctx of windows.values()) {
       if (ctx.win.isDestroyed()) continue;
-      ctx.win.webContents.send('downloads', sum);
+      ctx.win.webContents.send('downloads', dl.summary(dlGroup(ctx)));
       const p = ctx.panels.downloads;
-      if (p) tellPanel(p, { items });
+      if (p) tellPanel(p, { items: dl.items(dlGroup(ctx)) });
     }
   }, 200);
 }
@@ -1219,13 +1246,13 @@ ipcMain.on('panel', (e, action, arg) => {
       p.height = Number(arg) || 0;
       if (p.shown) p.view.setBounds(downloadsBox(ctx));
     } else if (action === 'open') {
-      dl.open(Number(arg));
+      dl.open(Number(arg), dlGroup(ctx));
       hidePanel(p);
     } else if (action === 'show') {
-      dl.show(Number(arg));
+      dl.show(Number(arg), dlGroup(ctx));
       hidePanel(p);
     } else if (action === 'cancel') {
-      dl.cancel(Number(arg));
+      dl.cancel(Number(arg), dlGroup(ctx));
     } else if (action === 'close') {
       hidePanel(p);
       pageOf(ctx).focus();
@@ -1530,7 +1557,9 @@ function ctxOfPage(wc) {
 
 ipcMain.handle('page', async (e, action, arg) => {
   if (!e.senderFrame || e.senderFrame !== e.sender.mainFrame) return undefined; // 只认最外层的网页
+  // 只认标签 (网页开的小窗口里就算打开了自己的页面也不理); 危险网站的警告页例外 (小窗口里也会换成它, 「返回」「仍然访问」要能点)
   const url = e.senderFrame.url;
+  if (!tabOfWc(e.sender) && !isPage(url, 'danger.html')) return undefined;
   if (isPage(url, 'tor.html')) { // Tor 窗口连接时的页面
     if (action === 'torState') return tor.state();
     if (action === 'torRetry' && tabOfWc(e.sender)?.ctx.tor) startTor();
@@ -2024,7 +2053,7 @@ function setupSession(ses, p, count = false) {
   ses.registerPreloadScript({ type: 'frame', filePath: path.join(__dirname, 'fp-preload.js') }); // 防指纹 (掺杂音)
   ses.registerPreloadScript({ type: 'service-worker', filePath: path.join(__dirname, 'fp-sw-preload.js') }); // service worker 里也掺
   fpServiceWorkers(ses);
-  dl.track(ses, downloadsChanged);
+  dl.track(ses, downloadsChanged, { priv: ses !== session.defaultSession }); // 无痕、Tor 窗口的下载只列在那种窗口里
   ses.setPermissionRequestHandler((wc, permission, cb, details) => {
     if (ALWAYS.has(permission)) return cb(true);
     const origin = originOf(details.requestingUrl || wc.getURL());
@@ -2099,7 +2128,7 @@ function siteInfo(ctx) {
   if (!origin) return null;
   return {
     host: new URL(url).host,
-    ads: !adblock.isPaused(url),
+    ads: !adblock.isPaused(url, ctx.ses),
     perms: permsOf.get(ctx.ses).list(origin).map(({ kind, value }) => ({ kind, on: value === 'allow' })),
     blocked: elb.list(url).length,
   };
@@ -2418,7 +2447,7 @@ function siteChange(ctx, action, arg) {
   const origin = originOf(url);
   if (!origin) return;
   if (action === 'ads') {
-    adblock.setPaused(url, !arg); // 关掉: 这个网站不拦; 重新加载才算数
+    adblock.setPaused(url, !arg, ctx.private ? ctx.ses : null); // 关掉: 这个网站不拦; 重新加载才算数 (无痕窗口里的只记在内存里)
     wc.reload();
   } else if (action === 'perm' && arg) {
     permsOf.get(ctx.ses).set(origin, String(arg.kind), arg.on ? 'allow' : 'block');
@@ -2482,6 +2511,7 @@ function privateSession() {
 }
 function privateClosed() {
   if (!privateSes || [...windows.values()].some((c) => c.private && !c.tor)) return;
+  dl.forget(privateSes);
   privateSes.clearStorageData().catch(() => {});
   privateSes.clearCache().catch(() => {});
   privateSes = null;
@@ -2521,7 +2551,7 @@ function fpSeed(ses, site) {
 const FP_SRC = require('./fp-farble.js').toString();
 function fpFor(ses, url) {
   const site = createFireproof.siteOf(url);
-  if (!site || adblock.isPaused(url)) return { mode: 'off' }; // 网站设置里关了拦截的网站不掺 (网站坏了的退路)
+  if (!site || adblock.isPaused(url, ses)) return { mode: 'off' }; // 网站设置里关了拦截的网站不掺 (网站坏了的退路)
   const strict = !!torSes && ses === torSes;
   return { mode: strict ? 'strict' : 'standard', seed: fpSeed(ses, site), src: FP_SRC };
 }
@@ -2604,6 +2634,7 @@ function torChanged(state) {
 function torClosed() {
   if (!torSes || [...windows.values()].some((c) => c.tor)) return;
   tor.stop();
+  dl.forget(torSes);
   torSes.clearStorageData().catch(() => {});
   torSes.clearCache().catch(() => {});
   torSes = null;
@@ -2888,7 +2919,7 @@ function createWindow({ restore = null, priv = false, tor: isTor = false, url = 
   reviveOnCrash(win.webContents);
   win.webContents.on('did-finish-load', () => {
     send(ctx);
-    win.webContents.send('downloads', dl.summary());
+    win.webContents.send('downloads', dl.summary(dlGroup(ctx)));
   });
   win.webContents.on('before-input-event', (e, input) => tabKeys(ctx, e, input));
   win.on('enter-full-screen', () => win.webContents.send('fullscreen', true));
@@ -2925,6 +2956,7 @@ function createWindow({ restore = null, priv = false, tor: isTor = false, url = 
     if (isTor) setImmediate(torClosed);
     else if (priv) setImmediate(privateClosed);
     for (const t of ctx.tabs) if (!t.view.webContents.isDestroyed()) t.view.webContents.close();
+    if (priv || ctx.wiping) for (const w of ctx.popups || []) if (!w.isDestroyed()) w.destroy();
     for (const p of Object.values(ctx.panels)) {
       panelOwner.delete(p.view.webContents.id);
       if (!p.view.webContents.isDestroyed()) p.view.webContents.close();
@@ -3168,7 +3200,7 @@ app.whenReady().then(() => {
   T = strings(app.getLocale(), process.platform);
   const ud = app.getPath('userData');
   adblock.init(jsonFile(path.join(ud, 'adblock.json'), {}));
-  if (SHOT && (process.env.BROWSER_SHOT_URL || process.env.BROWSER_SHOT_TURTLE)) {
+  if (SHOT && (process.env.BROWSER_SHOT_URL || process.env.BROWSER_SHOT_TURTLE || process.env.BROWSER_SHOT_MONKEY)) {
     adblock.load(ud); // 查真网页时用真的名单 (存在测试的资料夹里)
   } else if (SHOT) {
     adblock.useRules('/zhixin-test-ad.\n##.zhixin-test-banner'); // 测试不从网上拿名单, 用两条自己的规则
