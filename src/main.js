@@ -1,6 +1,6 @@
 // 主程序: 开窗口; 最上面一排标签页, 下面一条工具栏 (按钮、地址栏), 再下面放网页。
 // 每个标签页是一个 WebContentsView, 平常只显示选中的那个; 分屏时两个并排。
-const { app, BrowserWindow, WebContentsView, webContents, ipcMain, Menu, session, nativeTheme, nativeImage, clipboard, dialog, net, screen, systemPreferences, safeStorage, utilityProcess } = require('electron');
+const { app, BrowserWindow, WebContentsView, webContents, ipcMain, Menu, session, nativeTheme, nativeImage, clipboard, dialog, net, screen, systemPreferences, safeStorage, utilityProcess, ShareMenu } = require('electron');
 const path = require('node:path');
 const { pathToFileURL, fileURLToPath } = require('node:url');
 const toUrl = require('./ui/tourl.js');
@@ -251,6 +251,8 @@ function layout(ctx) {
   hidePwList(ctx);
   const dp = ctx.panels.downloads;
   if (dp?.shown) dp.view.setBounds(downloadsBox(ctx));
+  const mp = ctx.panels.menu;
+  if (mp?.shown) mp.view.setBounds(menuBox(ctx));
 }
 
 function go(ctx, text) {
@@ -975,7 +977,8 @@ function panelOf(ctx, name) {
   const view = new WebContentsView({ webPreferences: { preload: path.join(__dirname, 'panel-preload.js') } });
   const p = { view, name, shown: false, ready: false, last: null, select: false, height: 0, hiddenAt: 0 };
   ctx.panels[name] = p;
-  view.setBorderRadius(10);
+  if (name === 'menu') view.setBackgroundColor('#00000000'); // ☰ 菜单: 透明地盖住工具栏下面整块, 菜单自己画圆角
+  else view.setBorderRadius(10);
   view.setVisible(false);
   ctx.win.contentView.addChildView(view);
   const wc = view.webContents;
@@ -1008,6 +1011,7 @@ function panelOf(ctx, name) {
     });
   }
   if (name === 'bookmark') wc.on('blur', () => closeBubble(ctx));
+  if (name === 'menu') wc.on('blur', () => closeMenu(ctx, false)); // 点到工具栏、换了程序: 关掉, 焦点留在点到的地方
   if (name === 'site' || name === 'translate') {
     wc.on('blur', () => {
       if (!p.shown) return;
@@ -1171,6 +1175,19 @@ ipcMain.on('panel', (e, action, arg) => {
   } else if (name === 'pwlist') {
     if (action === 'pick') pickPw(ctx, arg);
     else if (action === 'duck') pickDuck(ctx, arg);
+  } else if (name === 'menu') {
+    if (action === 'pick') pickMenu(ctx, arg?.path, arg?.mods);
+    else if (action === 'close') closeMenu(ctx);
+    else if (action === 'zoom') {
+      zoomTab(ctx, activeTab(ctx), Math.sign(Number(arg)) || 0);
+      const p = ctx.panels.menu;
+      const zoom = zoomOf(ctx);
+      if (p.last) p.last.zoom = zoom;
+      p.view.webContents.send('panel', { zoom });
+    } else if (action === 'full') {
+      closeMenu(ctx);
+      ctx.win.setFullScreen(!ctx.win.isFullScreen());
+    }
   } else if (name === 'perm') {
     if (action === 'allow' || action === 'block') answerPerm(ctx, action === 'allow');
   } else if (name === 'translate') {
@@ -1817,13 +1834,17 @@ ipcMain.on('zhixin-turtle', (e, id, href) => {
 // YouTube 网页里点了: open 用播放器打开 (remember = 以后都这样); no 不用了 (remember = 以后不问)
 ipcMain.handle('zhixin-turtle-do', (e, arg) => {
   if (!turtle || !topFrame(e) || !(isYouTube(e.senderFrame.url) || isYouTube(String(arg?.href)))) return false;
-  if (!tabOfWc(e.sender)) return false;
+  const owner = tabOfWc(e.sender);
+  if (!owner) return false;
   if (arg?.act === 'open') {
     const v = ytVideo(`https://www.youtube.com/watch?v=${arg.id}&t=${arg.t | 0}`);
     if (arg.remember) turtle.set({ mode: 'always' });
     turtleChanged();
-    if (v) e.sender.loadURL(playerUrl(v)).catch(() => {});
-    return !!v;
+    if (!v) return false;
+    // 从视频列表点的: 开在右边的新标签、马上切过去, YouTube 这一页不动 (不然退回来要重新加载); 视频页上点的: 这一页换成播放器
+    if (arg.newTab) addTab(owner.ctx, playerUrl(v), { after: owner.tab });
+    else e.sender.loadURL(playerUrl(v)).catch(() => {});
+    return true;
   }
   if (arg?.act === 'no') {
     if (arg.remember) turtle.set({ interacted: true });
@@ -2129,16 +2150,7 @@ function mainMenuItems(ctx, rect) {
     { label: T.newPrivate, ...acc('CmdOrCtrl+Shift+N'), click: () => createWindow({ priv: true }) },
     { label: T.newTor, ...acc('CmdOrCtrl+Alt+N'), click: () => openTor(null, { newWindow: true }) },
     sep,
-    {
-      label: T.zoom,
-      submenu: [
-        { label: T.zoomIn, ...acc('CmdOrCtrl+Plus'), click: () => commands.zoomIn(ctx) },
-        { label: T.zoomOut, ...acc('CmdOrCtrl+-'), click: () => commands.zoomOut(ctx) },
-        { label: T.actualSize, ...acc('CmdOrCtrl+0'), click: () => commands.actualSize(ctx) },
-        sep,
-        { label: m.fullScreen, click: () => ctx.win.setFullScreen(!ctx.win.isFullScreen()) },
-      ],
-    },
+    { type: 'zoom', label: T.zoom }, // 一行: 缩放  −  100%  +  全屏 (点 − + 菜单不关)
     sep,
     ...(ctx.private ? [] : [{ label: T.wengu, click: () => openWengu(ctx) }]),
     { label: T.duckAi, click: () => addTab(ctx, DUCK_AI, { after: tab }) },
@@ -2184,17 +2196,84 @@ function mainMenuItems(ctx, rect) {
     ...(mac ? [] : [sep, { label: m.quit.trim(), click: () => app.quit() }]),
   ];
 }
-// 菜单弹在 ☰ 按钮下面, 右边跟按钮对齐 (菜单多宽只能估: 中文字 14 像素, 别的 7.5)
+// ---- ☰ 菜单: 自己画的 (像 Brave: 缩放那一行 − 100% + 能连着点; 系统的菜单一行里放不了按钮) ----
+// 小框透明地盖住 ☰ 按钮下面整块, 菜单画在按钮下面、右边对齐, 子菜单往左边弹; 点空白处、Esc、点到别处就关
+function menuBox(ctx) {
+  const [w, h] = ctx.win.getContentSize();
+  const y = Math.min(ctx.menuTop || BAR, h);
+  return { x: 0, y, width: w, height: h - y };
+}
+// 快捷键怎么写: 苹果电脑 ⇧⌘T, Windows Ctrl+Shift+T
+function accelText(a) {
+  const parts = String(a).split('+');
+  let key = parts.pop() || '+';
+  if (key === '' || key === 'Plus') key = '+';
+  const mods = parts.map((x) => (x === 'CmdOrCtrl' ? (mac ? 'Cmd' : 'Ctrl') : x));
+  if (!mac) return [...mods, key === 'Backspace' ? 'Backspace' : key].join('+');
+  const sym = { Ctrl: '⌃', Alt: '⌥', Shift: '⇧', Cmd: '⌘' };
+  return ['Ctrl', 'Alt', 'Shift', 'Cmd'].filter((x) => mods.includes(x)).map((x) => sym[x]).join('') + ({ Backspace: '⌫' }[key] || key);
+}
+// 菜单项变成能发给小框的样子 (点了做什么留在主程序, 小框只发回第几项)
+function menuData(items) {
+  return items.map((i) => {
+    if (i.type === 'separator') return { sep: true };
+    if (i.type === 'zoom') return { zoom: true, label: i.label };
+    const o = { label: i.label, enabled: i.enabled !== false };
+    if (i.accelerator) o.accel = accelText(i.accelerator);
+    if (i.type === 'checkbox') o.check = !!i.checked;
+    if (i.icon) o.icon = typeof i.icon === 'string' ? i.icon : i.icon.toDataURL();
+    if (i.submenu) o.sub = menuData(i.submenu);
+    return o;
+  });
+}
+// 正在看的网页放大了多少 (自己的页面不缩放)
+function zoomOf(ctx) {
+  const wc = activeTab(ctx)?.view.webContents;
+  const can = !!wc && !wc.getURL().startsWith('file:');
+  return { pct: can ? Math.round(wc.getZoomFactor() * 100) : 100, can };
+}
 function mainMenu(ctx, rect) {
-  const items = mainMenuItems(ctx, rect);
-  const width = (t) => [...String(t || '')].reduce((n, ch) => n + (/[\u2e80-\uffff]/.test(ch) ? 14 : 7.5), 0);
-  const w = Math.max(...items.map((i) => width(i.label) + (i.accelerator ? 70 : 0))) + 56;
-  const x = Math.max(4, Math.round((Number(rect?.right) || 0) - w));
-  const y = Math.round(Number(rect?.bottom) || BAR - 4) + 2;
-  const menu = Menu.buildFromTemplate(items);
-  ctx.menuOpen = menu;
-  menu.once('menu-will-close', () => { if (ctx.menuOpen === menu) ctx.menuOpen = null; });
-  menu.popup({ window: ctx.win, x, y });
+  const p = panelOf(ctx, 'menu');
+  // 菜单开着时点 ☰: 那一下先让菜单收起来了 (失焦), 别又马上打开
+  if (p.shown || Date.now() - p.hiddenAt < 400) {
+    closeMenu(ctx);
+    return;
+  }
+  const [w] = ctx.win.getContentSize();
+  ctx.menuItems = mainMenuItems(ctx, rect);
+  ctx.menuTop = Math.round(Number(rect?.bottom) || BAR - 4) + 2;
+  ctx.menuGap = Math.max(4, w - Math.round(Number(rect?.right) || w - 8)); // 菜单右边离窗口右边多远 (窗口变宽窄时跟着按钮走)
+  showPanel(ctx, p, menuBox(ctx));
+  tellPanel(p, { items: menuData(ctx.menuItems), gap: ctx.menuGap, zoom: zoomOf(ctx) }, true);
+}
+function closeMenu(ctx, refocus = true) {
+  const p = ctx.panels.menu;
+  if (!p?.shown) return;
+  hidePanel(p);
+  if (!refocus) p.hiddenAt = Date.now(); // 失焦关的 (多半是点了 ☰ 本身): 紧接着那一下点击别再打开
+  ctx.menuItems = null;
+  const wc = activeTab(ctx)?.view.webContents;
+  if (refocus && wc && !wc.isDestroyed()) wc.focus();
+}
+// 小框里点了一项: path 是第几项 (子菜单里的再往下数)
+function pickMenu(ctx, path, mods) {
+  let list = ctx.menuItems;
+  let item = null;
+  for (const i of Array.isArray(path) ? path : []) {
+    item = list?.[i];
+    list = item?.submenu;
+  }
+  if (!item || item.enabled === false || item.submenu) return;
+  const top = ctx.menuTop;
+  closeMenu(ctx);
+  if (item.role === 'shareMenu') {
+    const [w] = ctx.win.getContentSize();
+    new ShareMenu(item.sharingItem).popup({ window: ctx.win, x: Math.max(4, w - ctx.menuGap - 260), y: top });
+    return;
+  }
+  if (typeof item.click !== 'function') return;
+  const e = { metaKey: !!mods?.metaKey, ctrlKey: !!mods?.ctrlKey, shiftKey: !!mods?.shiftKey };
+  item.click(item.type === 'checkbox' ? { ...item, checked: !item.checked } : item, ctx.win, e);
 }
 // 生成一个私密 Duck 地址, 拷贝下来, 告诉一声
 async function duckCopy(ctx) {
@@ -3206,7 +3285,7 @@ app.whenReady().then(() => {
       hist: () => hist, marks: () => marks, chromeOpts, danger, translator: () => translator, startTr, stopTr, openTr, sessionData, restoreSession, saveSessionNow, panels: (c) => c.panels, bookmarksChanged,
       adblock, perms: () => perms, fp: () => fp, elb: () => elb, pickElement, unblockEls, siteInfo, tor: () => tor, setTorTest: (fn) => { torTest = fn; }, openTor, torSes: () => torSes, openPrivate, privateSes: () => privateSes, pwds: () => pwds, consent, fire,
       isDefault, duck: () => duck, favs: () => favs, stats: () => stats, favsChanged, adblockReady: () => adblock.ready(),
-      turtle: () => turtle, stateOf, wenguSes: () => wenguSes, searchEngine, suggestRows, mainMenuItems, mediaAction, duplicateTab, closeMany, openDuckAi, duckQuery, duckAsked,
+      turtle: () => turtle, stateOf, wenguSes: () => wenguSes, searchEngine, suggestRows, mainMenuItems, mainMenu, closeMenu, mediaAction, duplicateTab, closeMany, openDuckAi, duckQuery, duckAsked,
     });
   }
 

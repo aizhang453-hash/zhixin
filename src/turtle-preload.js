@@ -48,7 +48,8 @@ function videoOf(href) {
   }
 }
 const visible = (sel) => [...document.querySelectorAll(sel)].find((el) => el.getClientRects().length && el.offsetWidth > 0);
-const open = (v, remember = false) => ipcRenderer.invoke('zhixin-turtle-do', { act: 'open', id: v.id, t: v.t, remember, href: location.href }).catch(() => {});
+// newTab: 从视频列表 (首页、搜索结果、旁边的推荐) 点的, 播放器开在右边的新标签, 这一页留着不动 (用户 2026-12-12 要的, 不然退回来要重新加载)
+const open = (v, remember = false, newTab = false) => ipcRenderer.invoke('zhixin-turtle-do', { act: 'open', id: v.id, t: v.t, remember, newTab, href: location.href }).catch(() => {});
 
 let cfg = null; // { mode, interacted, allow, T }
 let cleanup = [];
@@ -177,7 +178,7 @@ function thumbButton() {
     e.preventDefault();
     const v = thumbFor && videoOf(thumbFor.href);
     thumbBtn.style.display = 'none';
-    if (v) open(v);
+    if (v) open(v, false, true);
   });
   document.documentElement.appendChild(thumbBtn);
   return thumbBtn;
@@ -203,7 +204,7 @@ function listen() {
   }, true);
   window.addEventListener('scroll', hideThumb, true);
 
-  // ---- 总是: 点视频直接用播放器开 (带 Cmd、Shift 这些键的点击照旧) ----
+  // ---- 总是: 点视频直接用播放器开, 开在新标签 (带 Cmd、Shift 这些键的点击照旧) ----
   window.addEventListener('click', (e) => {
     if (cfg?.mode !== 'always' || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     if (!(e.target instanceof Element)) return;
@@ -214,7 +215,7 @@ function listen() {
     if (!v) return;
     e.preventDefault();
     e.stopImmediatePropagation();
-    open(v);
+    open(v, false, true);
   }, true);
 }
 

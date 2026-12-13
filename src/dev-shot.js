@@ -760,10 +760,70 @@ module.exports = async function shoot(dir, ctx, f) {
         '—', T.find, MAC ? [T.share] : [], T.print, T.savePage, '—', T.moreTools, '—', T.settingsMenu, MAC ? [] : ['—', m.quit.trim()]);
       check('☰ 菜单: 一项一项', got === want, got);
       const sub = (l) => mi.find((i) => i.label === l).submenu.map((i) => i.label || '—').join(' | ');
-      check('☰ 菜单: 缩放、书签、历史记录、Duck 邮箱', sub(T.zoom) === J(T.zoomIn, T.zoomOut, T.actualSize, '—', m.fullScreen)
+      check('☰ 菜单: 缩放是一行, 书签、历史记录、Duck 邮箱', mi.find((i) => i.label === T.zoom)?.type === 'zoom'
         && sub(T.bookmarks).startsWith(J(T.bookmarkPage, T.bookmarkManager, T.showBookmarksBar, T.importChrome))
         && sub(T.history) === J(T.showHistory, T.reopenTab, '—', T.fire + '…')
-        && sub(T.duckMail) === J(T.duckTurnOn), `${sub(T.zoom)} / ${sub(T.bookmarks)} / ${sub(T.history)} / ${sub(T.duckMail)}`);
+        && sub(T.duckMail) === J(T.duckTurnOn), `${sub(T.bookmarks)} / ${sub(T.history)} / ${sub(T.duckMail)}`);
+
+      // 自己画的菜单 (像 Brave): 缩放一行 − 100% + 连着点菜单不关; 子菜单往左弹; 点空白处关; 点一项做那件事
+      {
+        const until = async (fn, ms = 4000) => { for (let i = 0; i < ms / 100 && !(await fn()); i++) await wait(100); };
+        const W = ctx.win.getContentSize()[0];
+        const open = async () => {
+          f.mainMenu(ctx, { right: W - 10, bottom: 80 });
+          await until(async () => !!f.panels(ctx).menu?.ready && !!f.panels(ctx).menu.shown
+            && (await f.panels(ctx).menu.view.webContents.executeJavaScript(`!!document.querySelector('.menu .row')`).catch(() => false)));
+          return f.panels(ctx).menu;
+        };
+        const pw = cur.view.webContents;
+        pw.setZoomFactor(1);
+        let mp = await open();
+        const mjs = (code) => mp.view.webContents.executeJavaScript(code);
+        const pct = () => mjs(`document.querySelector('.zoom-row .pct').textContent`);
+        check('自己画的菜单: 开在 ☰ 下面, 右边对齐, 缩放一行写 100%', (await pct()) === '100%'
+          && Math.abs((await mjs(`document.querySelector('.menu').getBoundingClientRect().right`)) - (W - 10)) <= 1
+          && mp.view.getBounds().y === 82, `${await pct()} ${JSON.stringify(mp.view.getBounds())}`);
+        await mjs(`document.querySelector('.zoom-row [data-z="1"]').click(); 0`);
+        await until(async () => (await pct()) === '110%');
+        await mjs(`document.querySelector('.zoom-row [data-z="1"]').click(); 0`);
+        await until(async () => (await pct()) === '125%');
+        check('自己画的菜单: 点两下 + 放大到 125%, 菜单还开着', Math.round(pw.getZoomFactor() * 100) === 125 && mp.shown && (await pct()) === '125%', `${pw.getZoomFactor()} ${await pct()}`);
+        await cap('menu-zoom.png');
+        for (let i = 0; i < 3; i++) await mjs(`document.querySelector('.zoom-row [data-z="-1"]').click(); 0`);
+        await until(async () => (await pct()) === '90%');
+        check('自己画的菜单: 点三下 − 缩小到 90%', Math.round(pw.getZoomFactor() * 100) === 90 && mp.shown);
+        pw.setZoomFactor(1);
+        // 鼠标移到「书签」上: 往左弹出子菜单
+        const bmRow = mi.findIndex((i) => i.label === T.bookmarks);
+        await mjs(`document.querySelectorAll('.menu')[0].children[${bmRow}].dispatchEvent(new MouseEvent('mouseenter')); 0`);
+        await until(async () => (await mjs(`document.querySelectorAll('.menu').length`)) === 2);
+        const subOk = await mjs(`(() => { const [a, b] = [...document.querySelectorAll('.menu')].map((m) => m.getBoundingClientRect());
+          return b.right <= a.left + 6 && [...document.querySelectorAll('.menu')[1].querySelectorAll('.label')].map((x) => x.textContent).join('|'); })()`);
+        check('自己画的菜单: 鼠标移到「书签」, 往左弹出子菜单', typeof subOk === 'string' && subOk.startsWith(J(T.bookmarkPage, T.bookmarkManager, T.showBookmarksBar).split(' | ').join('|')), String(subOk));
+        await cap('menu-sub.png');
+        await mjs(`document.getElementById('back').click(); 0`);
+        await until(async () => !mp.shown);
+        check('自己画的菜单: 点空白处关掉', !mp.shown);
+        // 点「新标签页」: 开新标签, 菜单关
+        const k2 = ctx.tabs.length;
+        mp = await open();
+        await mjs(`document.querySelector('.menu .row').click(); 0`);
+        await until(async () => ctx.tabs.length === k2 + 1);
+        await settle();
+        check('自己画的菜单: 点「新标签页」开了新标签, 菜单关了', ctx.tabs.length === k2 + 1 && !mp.shown && urlOf(activeTabOf()).endsWith('home.html'), `${ctx.tabs.length - k2} ${mp.shown} ${urlOf(activeTabOf())}`);
+        if (ctx.active !== cur.id) f.closeTab(ctx, ctx.active);
+        f.selectTab(ctx, cur.id);
+        await settle();
+        // Esc 关掉; 键盘上下选
+        mp = await open();
+        mp.view.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Down' });
+        mp.view.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Down' });
+        await wait(200);
+        check('自己画的菜单: 按两下 ↓ 选到第二项', (await mjs(`document.querySelector('.menu .row.on .label').textContent`).catch(() => '')) === m.newWindow);
+        mp.view.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+        await until(async () => !mp.shown);
+        check('自己画的菜单: 按 Esc 关掉', !mp.shown);
+      }
       const k = ctx.tabs.length;
       mi[0].click();
       await settle();
@@ -2001,10 +2061,17 @@ module.exports = async function shoot(dir, ctx, f) {
       f.go('https://www.youtube.com/results?search_query=x');
       await settle();
       await wait(700);
+      // 在 YouTube 上点视频: 右边开新标签放, YouTube 那页留着不动 (不然退回来要重新加载)
+      let listTab = tab();
+      let n0 = ctx.tabs.length;
       await js(`document.getElementById('th').click(); 0`);
       await until(async () => urlOf(tab()).startsWith('player.html'));
-      check('总是: 在 YouTube 上点视频 → 播放器', urlOf(tab()) === 'player.html?v=bbbbbbbbbbb', urlOf(tab()));
+      check('总是: 在 YouTube 上点视频 → 右边新标签开播放器, 马上切过去, YouTube 那页留着', urlOf(tab()) === 'player.html?v=bbbbbbbbbbb' && tab() !== listTab
+        && ctx.tabs.length === n0 + 1 && ctx.tabs.indexOf(tab()) === ctx.tabs.indexOf(listTab) + 1 && urlOf(listTab).includes('/results?'), `${urlOf(tab())} ${urlOf(listTab)}`);
       check('总是: 播放器上没有那个勾', await js(`document.getElementById('always').hidden`));
+      f.closeTab(ctx, tab().id);
+      f.selectTab(ctx, listTab.id);
+      await settle();
 
       // 每次问: 鼠标移到小图上有小乌龟, 点了用播放器开
       TU.set({ mode: 'ask' });
@@ -2014,9 +2081,14 @@ module.exports = async function shoot(dir, ctx, f) {
       await js(`document.getElementById('th').querySelector('img').dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); 0`);
       await wait(200);
       check('每次问: 鼠标移到视频小图上出现小乌龟', (await yt()).thumb === 'flex');
+      listTab = tab();
+      n0 = ctx.tabs.length;
       await js(`document.querySelector('.zhixin-turtle-thumb').click(); 0`);
       await until(async () => urlOf(tab()).startsWith('player.html'));
-      check('点小图上的小乌龟 → 播放器', urlOf(tab()) === 'player.html?v=bbbbbbbbbbb', urlOf(tab()));
+      check('点小图上的小乌龟 → 新标签开播放器, YouTube 那页留着', urlOf(tab()) === 'player.html?v=bbbbbbbbbbb' && ctx.tabs.length === n0 + 1 && urlOf(listTab).includes('/results?'), urlOf(tab()));
+      f.closeTab(ctx, tab().id);
+      f.selectTab(ctx, listTab.id);
+      await settle();
 
       // 不用了 + 记住: 以后不问, 只有小乌龟
       f.go('https://www.youtube.com/watch?v=fffffffffff');
