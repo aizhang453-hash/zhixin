@@ -38,9 +38,20 @@ test('选了 Brave Search 就用它搜', () => {
   assert.equal(toUrl.engineOf('brave').suggest, 'https://search.brave.com/api/suggest?q=');
 });
 
-test('认得两家的搜索结果页', () => {
+test('认得每家的搜索结果页', () => {
   assert.ok(toUrl.isSearch(S + 'x'));
   assert.ok(toUrl.isSearch('https://search.brave.com/search?q=x'));
+  assert.equal(toUrl('天气', 'google'), 'https://www.google.com/search?q=' + encodeURIComponent('天气'));
+  assert.equal(toUrl('天气', 'bing'), 'https://www.bing.com/search?q=' + encodeURIComponent('天气'));
+  assert.equal(toUrl('天气', 'yahoo'), 'https://search.yahoo.com/search?p=' + encodeURIComponent('天气'));
+  assert.ok(toUrl.isSearch('https://www.google.com/search?q=x&sca_esv=1') && toUrl.isSearch('https://search.yahoo.com/search?p=x'));
+  assert.equal(toUrl('天气', 'yandex'), 'https://yandex.com/search/?text=' + encodeURIComponent('天气'));
+  assert.equal(toUrl('天气', 'perplexity'), 'https://www.perplexity.ai/search?s=o&q=' + encodeURIComponent('天气'));
+  assert.ok(toUrl.isSearch('https://yandex.com/search/?text=x') && toUrl.isSearch('https://www.perplexity.ai/search?s=o&q=x'));
+  // Perplexity 没有搜索建议, 也没有另外的「问 AI」; Yandex 有搜索建议、没有「问 AI」
+  assert.equal(toUrl.engineOf('perplexity').suggest, undefined);
+  assert.equal(toUrl.engineOf('perplexity').ai, undefined);
+  assert.ok(toUrl.engineOf('yandex').suggest && !toUrl.engineOf('yandex').ai);
   assert.ok(!toUrl.isSearch('https://search.brave.com/'));
   assert.ok(!toUrl.isSearch('https://example.com/?q=x'));
 });

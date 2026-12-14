@@ -14,6 +14,19 @@ if (top && location.protocol === 'file:') {
   });
 }
 
+// ---- 用 POST 提交表单: 先告诉主程序 (主程序会把网址里的跟踪尾巴去掉重新打开, 这种不能那样改, 不然填的东西就丢了; 见 main.js cleanNav) ----
+if (top && /^https?:$/.test(location.protocol)) {
+  addEventListener('submit', (e) => {
+    const s = e.submitter;
+    const form = e.target;
+    const method = s?.hasAttribute('formmethod') ? s.formMethod : form.method;
+    if (String(method).toLowerCase() !== 'post') return;
+    try {
+      ipcRenderer.sendSync('zhixin-post', String(s?.hasAttribute('formaction') ? s.formAction : form.action));
+    } catch {}
+  }, true);
+}
+
 // ---- 记住密码 (只在网上的网页里; 这段代码跑在网页看不见的地方, 网页自己的程序碰不到) ----
 // 提交登录表单时把用户名和密码交给主程序 (主程序问你存不存);
 // 点进用户名或密码框时告诉主程序框在哪 (存过的话主程序在框下面列出来, 你点了才填)。

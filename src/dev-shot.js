@@ -771,8 +771,28 @@ module.exports = async function shoot(dir, ctx, f) {
       === J(T.openLinkTab, T.openLinkWindow, T.openLinkPrivate, T.openLinkTor, T.openLinkSplit, '—', T.saveLink, T.copyLink, T.copyLinkText, T.bookmarkLink, tail),
       labels({ linkURL: 'https://example.com/a', linkText: '例子' }));
     check('右键邮箱链接', labels({ linkURL: 'mailto:a@example.com?subject=x' }) === J(T.copyEmail, tail));
-    check('右键图片', labels({ mediaType: 'image', srcURL: 'https://example.com/a.png' })
+    check('右键图片: 用 DuckDuckGo 时没有「用图片搜索」(它没有)', labels({ mediaType: 'image', srcURL: 'https://example.com/a.png' })
       === J(T.openImageTab, T.saveImage, T.copyImage, T.copyImageLink, tail));
+    for (const [k, n, u] of [['google', 'Google', 'https://lens.google.com/uploadbyurl?url='], ['bing', 'Bing', 'https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:'],
+      ['yandex', 'Yandex', 'https://yandex.com/images/search?rpt=imageview&url=']]) {
+      f.setEngine(k);
+      const img = { mediaType: 'image', srcURL: 'https://example.com/a.png?utm_source=x&w=2' };
+      const ok = labels(img) === J(T.openImageTab, T.saveImage, T.copyImage, T.copyImageLink, '—', T.searchImage.replace('%e', n), tail);
+      const n1 = ctx.tabs.length;
+      menuOf(img).find((i) => i.label === T.searchImage.replace('%e', n)).click();
+      await settle();
+      const got = ctx.tabs[ctx.tabs.indexOf(cur) + 1];
+      // 测试时这几家都挡掉, 会是「打不开」的提示页, 看它原来要打开的网址
+      const gu = got.view.webContents.getURL();
+      const want = /\/ui\/error\.html\?/.test(gu) ? new URL(gu).searchParams.get('url') : gu;
+      check(`右键图片: 选了 ${n} 时「用 ${n} 搜索图片」, 开在右边新标签页 (图片网址去掉跟踪尾巴)`, ok && ctx.tabs.length === n1 + 1
+        && want === u + encodeURIComponent('https://example.com/a.png?w=2') && ctx.active === got.id, `${labels(img)} ${want}`);
+      f.closeTab(ctx, got.id);
+      f.closed.pop();
+      f.selectTab(ctx, cur.id);
+    }
+    f.setEngine('ddg');
+    check('右键网页里画的图 (blob:) 没有「用图片搜索」', !labels({ mediaType: 'image', srcURL: 'blob:https://example.com/x' }).includes(T.searchImage.replace('%e', 'DuckDuckGo')));
     const vf = { isPaused: true, isMuted: false, hasAudio: true, canLoop: true, isLooping: false, canToggleControls: true, isControlsVisible: false, canShowPictureInPicture: true, canSave: true };
     check('右键视频', labels({ mediaType: 'video', srcURL: 'https://example.com/v.mp4', mediaFlags: vf })
       === J(T.play, T.mediaMute, T.loop, T.showControls, T.pip, '—', T.openVideoTab, T.saveVideo, T.copyVideoLink, tail),
@@ -1711,7 +1731,7 @@ module.exports = async function shoot(dir, ctx, f) {
     const siteLog = []; // 测试网站收到的每个请求 (看带没带 Cookie、GPC, 网址里有没有跟踪尾巴)
     const site = http.createServer((req, res) => {
       const u = req.url.split('?')[0];
-      siteLog.push({ url: req.url, cookie: req.headers.cookie || '', gpc: req.headers['sec-gpc'] || '' });
+      siteLog.push({ url: req.url, host: req.headers.host, cookie: req.headers.cookie || '', gpc: req.headers['sec-gpc'] || '', origin: req.headers.origin, referer: req.headers.referer });
       if (u === '/tp-set') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Set-Cookie': 'tp=1; SameSite=None; Secure; Path=/' });
         return res.end('<!doctype html><title>存 Cookie</title>');
@@ -1719,6 +1739,10 @@ module.exports = async function shoot(dir, ctx, f) {
       const js = {
         '/zhixin-test-ad.js': 'window.adLoaded = true',
         '/fine.js': 'window.fineLoaded = true',
+        // 网站自己的 service worker: /swz/ 下面的网页都由它接手打开 (不经过网络), 网页上写着它收到的是什么请求
+        '/swz-sw.js': `self.addEventListener('install', () => self.skipWaiting());
+          self.addEventListener('activate', (e) => e.waitUntil(clients.claim()));
+          self.addEventListener('fetch', (e) => { if (e.request.mode === 'navigate') e.respondWith(new Response('<!doctype html><title>sw</title>sw ' + e.request.method + ' ' + e.request.url, { headers: { 'Content-Type': 'text/html; charset=utf-8' } })); });`,
         '/cookie.js': `for (const [c, v] of [['.cmplz-accept', 'accept'], ['.cmplz-deny', 'deny']]) {
           document.querySelector(c).addEventListener('click', () => {
             window.choice = v;
@@ -1782,6 +1806,10 @@ module.exports = async function shoot(dir, ctx, f) {
       res.end(`<!doctype html><title>权限测试</title><h1>${u}</h1>`);
     });
     await new Promise((r) => site.listen(0, '127.0.0.1', r));
+    site.on('upgrade', (req, sock) => { // WebSocket: 只记下请求带了什么
+      siteLog.push({ url: req.url, host: req.headers.host, origin: req.headers.origin, referer: req.headers.referer, ws: true });
+      sock.destroy();
+    });
     const base = `http://127.0.0.1:${site.address().port}`;
     const origin = base;
     const pjs = (js, t = activeTabOf()) => t.view.webContents.executeJavaScript(js, true);
@@ -1871,6 +1899,30 @@ module.exports = async function shoot(dir, ctx, f) {
     check('打开时去掉了跟踪尾巴, 别的留着', urlOf(activeTabOf()) === `${base}/clean?id=5#top`, urlOf(activeTabOf()));
     const cleanReqs = siteLog.slice(cleanFrom).map((r) => r.url);
     check('带尾巴的网址根本没发给网站', cleanReqs.includes('/clean?id=5') && !cleanReqs.some((x) => /utm_|fbclid/.test(x)), JSON.stringify(cleanReqs));
+    {
+      // 网站自己的 service worker 接手打开网页 (请求不经过网络, Brave 1.101 修的同一个毛病): 也要去掉
+      const swBody = () => pjs('document.body.textContent');
+      const swGo = async (fn) => {
+        await fn();
+        for (let i = 0; i < 30 && !/^sw /.test(await swBody().catch(() => '')); i++) await wait(100);
+        await settle();
+      };
+      check('网站的 service worker 装好了', (await pjs(`navigator.serviceWorker.register('/swz-sw.js', { scope: '/swz/' }).then((r) => new Promise((ok) => {
+        const w = r.installing || r.waiting || r.active;
+        if (w.state === 'activated') ok(true);
+        else w.addEventListener('statechange', () => w.state === 'activated' && ok(true));
+      }))`)) === true);
+      await swGo(() => f.go(`${base}/swz/a?utm_source=news&id=6`));
+      check('网站的 service worker 接手打开: 地址栏打开的也去掉了跟踪尾巴', urlOf(activeTabOf()) === `${base}/swz/a?id=6` && (await swBody()) === `sw GET ${base}/swz/a?id=6`,
+        `${urlOf(activeTabOf())} ${await swBody()}`);
+      await swGo(() => pjs(`location.href = '/swz/b?fbclid=x&id=7'; 0`));
+      check('网站的 service worker 接手打开: 网页里点过去的也去掉了', urlOf(activeTabOf()) === `${base}/swz/b?id=7` && (await swBody()) === `sw GET ${base}/swz/b?id=7`,
+        `${urlOf(activeTabOf())} ${await swBody()}`);
+      await swGo(() => pjs(`document.body.innerHTML = '<form method="post" action="/swz/c?utm_source=x"><input name="q" value="1"><button>提交</button></form>';
+        document.querySelector('button').click(); 0`));
+      check('用 POST 提交的表单不改 (改了填的东西就丢了)', (await swBody()) === `sw POST ${base}/swz/c?utm_source=x`, await swBody());
+      await pjs('navigator.serviceWorker.getRegistrations().then((rs) => Promise.all(rs.map((r) => r.unregister()))).then(() => 0)');
+    }
     const { clipboard } = require('electron');
     const realWrite = clipboard.writeText;
     let copied = null;
@@ -2154,7 +2206,7 @@ module.exports = async function shoot(dir, ctx, f) {
       // 问 Duck.ai: 不列搜索建议, 回车把字填进 Duck.ai
       await njs(`document.querySelector('#mode [data-mode=ai]').click(); 0`);
       await wait(200);
-      check('切到 Duck.ai: 按钮亮了、框里提示换了', (await njs(`document.querySelector('#mode .on').dataset.mode === 'ai' && q.placeholder === ${JSON.stringify(T.askAi)}`)) === true);
+      check('切到 Duck.ai: 按钮亮了、框里提示换了', (await njs(`document.querySelector('#mode .on').dataset.mode === 'ai' && q.placeholder === ${JSON.stringify(T.askAi.replace('%s', 'Duck.ai'))}`)) === true);
       await njs(`q.focus(); q.value = 'exa'; q.dispatchEvent(new Event('input')); 0`);
       await wait(900);
       check('问 Duck.ai 时不列搜索建议', !f.panels(ctx).suggest?.shown);
@@ -2236,6 +2288,32 @@ module.exports = async function shoot(dir, ctx, f) {
       // 网页和图标可能走同一条连接, 代理只记一次; 是 data: 就说明是 Tor 窗口自己的 session (只走 tor) 拿的, 不是工具栏直接连
       check('Tor 窗口里的网页图标也是经过 tor 拿的', String(ttab.icon || '').startsWith('data:image/'), String(ttab.icon).slice(0, 30));
       await cap('tor-page.png', tc);
+      {
+        // .onion 网站往别的网站发请求: Origin、Referer 里不带这个 .onion 地址 (像 Brave、Tor 浏览器); 同一个网站里的照旧
+        const o0 = siteLog.length;
+        await tjs(`fetch('http://zxclear.test/onion-xo', { method: 'POST', mode: 'no-cors', body: 'a' }).catch(() => {});
+          fetch('/onion-same', { method: 'POST', body: 'a' }).catch(() => {});
+          new Image().src = 'http://zxclear.test/onion-img.png';
+          try { new WebSocket('ws://zxclear.test/onion-ws'); } catch {}
+          0`);
+        const got = (u) => siteLog.slice(o0).find((r) => r.url === u);
+        for (let i = 0; i < 40 && !['/onion-xo', '/onion-same', '/onion-img.png', '/onion-ws'].every(got); i++) await wait(100);
+        const xo = got('/onion-xo');
+        const img = got('/onion-img.png');
+        const ws = got('/onion-ws');
+        const same = got('/onion-same');
+        check('Tor 窗口: .onion 网站发到别的网站的请求不带 .onion 地址 (Origin、Referer、WebSocket 都是)', !!xo && !!img && !!ws
+          && ![xo.origin, xo.referer, img.origin, img.referer, ws.origin, ws.referer].some((v) => /onion/.test(v || '')), JSON.stringify([xo, img, ws]));
+        check('Tor 窗口: 同一个 .onion 网站里的请求照旧带着', same?.origin === 'http://zxtest.onion' && same?.referer === 'http://zxtest.onion/iconpage', JSON.stringify(same));
+        await tjs(`location.href = 'http://zxclear.test/onion-nav'; 0`);
+        for (let i = 0; i < 40 && ttab.view.webContents.getURL() !== 'http://zxclear.test/onion-nav'; i++) await wait(100);
+        await settle(tc);
+        const nav = got('/onion-nav');
+        check('Tor 窗口: 从 .onion 网站点到别的网站, 那边看不到从哪来 (请求和网页里都是)', !!nav && !/onion/.test(nav.referer || '') && (await tjs('document.referrer')) === '',
+          `${JSON.stringify(nav)} ${await tjs('document.referrer').catch(() => '?')}`);
+        ttab.view.webContents.navigationHistory.goBack();
+        await settle(tc);
+      }
       // 再开新标签: 已经连上, 直接打开; 本机的地址也走 tor
       const n0 = seen().length;
       const t2 = f.addTab(tc, `${base}/x`);
@@ -2347,8 +2425,13 @@ module.exports = async function shoot(dir, ctx, f) {
       f.commands.settings(ctx);
       await settle();
       check('设置页: 七行', await js(`[...document.querySelectorAll('.set')].filter((r) => !r.hidden).length`) === (process.platform === 'darwin' ? 7 : 6));
-      check('设置页: 搜索引擎默认 DuckDuckGo, 能选 Brave Search', f.searchEngine() === 'ddg'
-        && await js(`JSON.stringify([...document.getElementById('engine').options].map((o) => o.text)) + document.getElementById('engine').value`) === '["DuckDuckGo","Brave Search"]ddg');
+      check('设置页: 搜索引擎默认 DuckDuckGo, 能选 Brave Search、Google、Bing、Yahoo、Yandex、Perplexity', f.searchEngine() === 'ddg'
+        && await js(`JSON.stringify([...document.getElementById('engine').options].map((o) => o.text)) + document.getElementById('engine').value`) === '["DuckDuckGo","Brave Search","Google","Bing","Yahoo","Yandex","Perplexity"]ddg');
+      const homeTab = f.addTab(ctx, undefined, { background: true }); // 开着的新标签页: 换了搜索引擎跟着变
+      await settle();
+      const homeMode = () => homeTab.view.webContents.executeJavaScript(`document.getElementById('mode').hidden`);
+      const hjs = (c) => homeTab.view.webContents.executeJavaScript(c, true);
+      check('新标签页: 用 DuckDuckGo 时有「搜索 / Duck.ai」', (await homeMode()) === false && (await hjs(`document.getElementById('mode-ai').textContent`)) === 'Duck.ai');
       check('设置页: 乌龟播放器是每次问, 书签栏开着', await js(`document.querySelector('.seg .on').dataset.v === 'ask' && document.getElementById('bar').checked
         && [...document.querySelectorAll('.seg button')].map((b) => b.textContent).join() === ${JSON.stringify([T.modeAlways, T.modeAsk, T.modeNever].join())}`));
       await cap('settings.png');
@@ -2356,9 +2439,47 @@ module.exports = async function shoot(dir, ctx, f) {
       await wait(300);
       const bRows = f.suggestRows('天气', []);
       check('选了 Brave Search: 打字回车去它那里搜', f.searchEngine() === 'brave' && bRows[0].url === 'https://search.brave.com/search?q=' + encodeURIComponent('天气'), JSON.stringify(bRows[0]));
+      // 每家: 回车去它那里搜; 新标签页「搜索 / 问 AI」换成它自己的 AI, 问的时候带上问题打开它 (测试时不真的打开)
+      const askVia = async (text) => {
+        let to = '';
+        const stop = (e) => { to = e.url; e.preventDefault(); };
+        homeTab.view.webContents.once('will-navigate', stop);
+        await hjs(`document.querySelector('#mode [data-mode=ai]').click(); q.value = ${JSON.stringify(text)}; document.getElementById('f').requestSubmit(); 0`);
+        await wait(500);
+        homeTab.view.webContents.removeListener('will-navigate', stop);
+        return to;
+      };
+      const Q = '天为什么是蓝的';
+      for (const [k, n, u, ai, who, url] of [
+        ['brave', 'Brave Search', 'https://search.brave.com/search?q=', 'Ask Brave', 'Brave', 'https://search.brave.com/ask?q='],
+        ['google', 'Google', 'https://www.google.com/search?q=', T.googleAi, 'Google', 'https://www.google.com/search?udm=50&q='],
+        ['bing', 'Bing', 'https://www.bing.com/search?q=', 'Copilot', 'Copilot', 'https://www.bing.com/copilotsearch?q='],
+        ['yahoo', 'Yahoo', 'https://search.yahoo.com/search?p=', 'Scout', 'Scout', 'https://search.yahoo.com/scout/chat?q='],
+      ]) {
+        if (k !== 'brave') {
+          await js(`{ const s = document.getElementById('engine'); s.value = '${k}'; s.dispatchEvent(new Event('change')); } 0`);
+          await wait(300);
+        }
+        check(`选了 ${n}: 打字回车去它那里搜, 开着的新标签页换成「搜索 / ${ai}」`, f.searchEngine() === k && f.suggestRows('天气', [])[0].url === u + encodeURIComponent('天气')
+          && (await homeMode()) === false && (await hjs(`document.getElementById('mode-ai').textContent`)) === ai);
+        const to = await askVia(Q);
+        const hint = await hjs('q.placeholder');
+        check(`新标签页问 ${ai}: 带上问题打开它`, to === url + encodeURIComponent(Q) && hint === T.askAi.replace('%s', who), `${to} ${hint}`);
+      }
+      // Yandex、Perplexity 没有另外的「问 AI」: 按钮收起来, 正在问 AI 的框回到搜索
+      for (const [k, n, u] of [['yandex', 'Yandex', 'https://yandex.com/search/?text='], ['perplexity', 'Perplexity', 'https://www.perplexity.ai/search?s=o&q=']]) {
+        await js(`{ const s = document.getElementById('engine'); s.value = '${k}'; s.dispatchEvent(new Event('change')); } 0`);
+        await wait(300);
+        check(`选了 ${n}: 打字回车去它那里搜, 新标签页没有「问 AI」, 框回到搜索`, f.searchEngine() === k && f.suggestRows('天气', [])[0].url === u + encodeURIComponent('天气')
+          && (await homeMode()) === true && (await hjs(`document.querySelector('#mode .on')?.dataset.mode + '|' + q.placeholder`)) === 'search|' + T.search,
+          await hjs(`document.querySelector('#mode .on')?.dataset.mode + '|' + q.placeholder`));
+      }
       await js(`{ const s = document.getElementById('engine'); s.value = 'ddg'; s.dispatchEvent(new Event('change')); } 0`);
       await wait(300);
-      check('换回 DuckDuckGo', f.searchEngine() === 'ddg' && f.suggestRows('天气', [])[0].url.startsWith('https://duckduckgo.com/?q='));
+      check('换回 DuckDuckGo', f.searchEngine() === 'ddg' && f.suggestRows('天气', [])[0].url.startsWith('https://duckduckgo.com/?q=') && (await homeMode()) === false
+        && (await hjs(`document.getElementById('mode-ai').textContent`)) === 'Duck.ai');
+      f.closeTab(ctx, homeTab.id);
+      f.closed.pop();
       await js(`document.getElementById('bar').click(); 0`);
       await wait(300);
       check('设置页: 关掉书签栏', f.marks().bar === false);

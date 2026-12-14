@@ -304,6 +304,7 @@ function go(ctx, text) {
 
 // 在这个标签里打开。温故跟平常的网页存储不一样, 换着开时在原地换一个新标签 (原来的能用「找回关掉的标签」找回来)
 function loadIn(ctx, tab, url) {
+  url = cleanUrl(url);
   if (!!tab.wengu === wengu.isWengu(url)) {
     tab.view.webContents.loadURL(url).catch(() => {});
     tab.view.webContents.focus();
@@ -365,6 +366,8 @@ function watchPopup(ctx, tab, w) {
   w.on('closed', () => ctx.popups.delete(w));
   w.webContents.setWindowOpenHandler(({ url, disposition }) => openFrom(ctx, tab, url, disposition));
   watchGesture(w.webContents);
+  w.webContents.on('will-navigate', (e) => cleanNav(w.webContents, e));
+  w.webContents.on('will-redirect', (e) => cleanNav(w.webContents, e, true));
   // 右键: 跟标签里的一样 (分屏、加书签、翻译、拦截这个东西这些跟标签有关的不给)
   w.webContents.on('context-menu', (_e, params) => {
     const items = popupMenu(ctx, tab, w.webContents, params);
@@ -400,6 +403,7 @@ function addTab(ctx, url = HOME_URL, { background = false, after = null, at = nu
   ctx.win.contentView.addChildView(view);
   raisePanels(ctx); // 找字的框、下载列表还浮在最上面
   wireTab(ctx, tab);
+  if (!restore) url = cleanUrl(url);
   if (ctx.tor) {
     view.webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp'); // 不然视频通话那套会绕过 Tor 露出 IP
     if (!restore && tor.state().status !== 'ready' && !isPage(url, 'tor.html')) url = torPage(url);
@@ -643,8 +647,11 @@ function wireTab(ctx, tab) {
     if (to) {
       e.preventDefault();
       wc.loadURL(to).catch(() => {});
+      return;
     }
+    cleanNav(wc, e);
   });
+  wc.on('will-redirect', (e) => cleanNav(wc, e, true));
   // 乌龟播放器里的视频开好了: 读视频的名字、看放不放得了
   wc.on('did-frame-finish-load', (_e, isMain) => {
     if (!isMain && isPage(wc.getURL(), 'player.html')) watchPlayer(wc);
@@ -900,6 +907,10 @@ function pageMenu(ctx, tab, p, popup = null) {
       { label: T.copyImage, click: () => wc.copyImageAt(p.x, p.y) },
     );
     if (web(p.srcURL)) items.push({ label: T.copyImageLink, click: () => clipboard.writeText(cleanUrl(p.srcURL)) });
+    // 用图片搜索: 跟着设置里的搜索引擎 (用户 2026-12-14 定的); 只有网上公开的图片 (有网址的) 能搜
+    if (web(p.srcURL) && engine.image) {
+      items.push({ type: 'separator' }, { label: label(T.searchImage.replace('%e', engine.name)), click: () => addTab(ctx, engine.image + encodeURIComponent(cleanUrl(p.srcURL)), { after: tab }) });
+    }
     sep();
   }
   // 视频、音频: 播放暂停、静音、循环、控件、画中画, 在新标签页打开、另存为、拷贝地址
@@ -1455,11 +1466,13 @@ ipcMain.on('bm', (e, action, id, arg) => {
 // ---- 地址栏打字时下面列出来的提示 ----
 // DuckDuckGo 给的搜索建议 (边打边问; 测试时不连它, 用假的)
 let remoteSuggest = async (text, signal) => {
-  const u = toUrl.engineOf(searchEngine()).suggest + encodeURIComponent(text);
+  const base = toUrl.engineOf(searchEngine()).suggest;
+  if (!base) return []; // Perplexity 没有搜索建议
+  const u = base + encodeURIComponent(text);
   const r = await net.fetch(u, { signal, credentials: 'omit' });
   return r.ok ? parseSuggest(await r.text()) : [];
 };
-if (SHOT && !process.env.BROWSER_SHOT_SEARCH) remoteSuggest = async (text) => [text + ' 规则', text + ' 在线'];
+if (SHOT && !process.env.BROWSER_SHOT_SEARCH) remoteSuggest = async (text) => (toUrl.engineOf(searchEngine()).suggest ? [text + ' 规则', text + ' 在线'] : []);
 
 const SUG_ROW = 36;
 
@@ -1725,6 +1738,9 @@ ipcMain.handle('page', async (e, action, arg) => {
       engineStore.data.engine = arg;
       engineStore.save();
       for (const ctx of windows.values()) if (ctx.sug?.shown) hideSuggest(ctx); // 提示是原来那个引擎给的, 收起
+      for (const wc of webContents.getAllWebContents()) { // 开着的新标签页: 搜索框跟着换 (问 AI 那个按钮也换)
+        if (!wc.isDestroyed() && isPage(wc.getURL(), 'home.html')) wc.send('page', { engine: arg });
+      }
       return true;
     }
     if (action === 'turtle') {
@@ -2130,7 +2146,31 @@ const GESTURE = new Set(['mouseDown', 'rawKeyDown', 'keyDown', 'touchStart']);
 function watchGesture(wc) {
   wc.on('input-event', (_e, ev) => { if (GESTURE.has(ev.type)) dlLeft.delete(wc); });
   // 自己从地址栏、书签打开的网页重新算; 网页自己跳的不算 (不然下一个、跳一下、再下一个)
-  wc.on('did-start-navigation', (e) => { if (e.isMainFrame && !e.isSameDocument && !e.initiator) dlLeft.delete(wc); });
+  wc.on('did-start-navigation', (e) => {
+    if (!e.isMainFrame || e.isSameDocument) return;
+    const mine = cleanLoads.get(wc) === e.url; // 网页自己跳的, 只是被换成了干净的网址重新打开 (cleanNav): 照样不算
+    if (mine) cleanLoads.delete(wc);
+    if (!e.initiator && !mine) dlLeft.delete(wc);
+  });
+}
+
+// ---- 网址里的跟踪尾巴: 平常在请求发出去前去掉 (adblock.js); 网站自己的 service worker 接手打开网页时, 请求不经过那里 (Brave 1.101 修的同一个毛病),
+// 所以网页要跳过去、要转到别的网址时, 先拦下来换成干净的网址重新打开。用 POST 提交的表单不动 (改成普通打开, 填的东西就丢了; Brave 也只管普通打开) ----
+const postNav = new WeakMap(); // 网页 -> 刚用 POST 提交的表单要去哪 (page-preload.js 提交时先说一声)
+const cleanLoads = new WeakMap(); // 网页 -> 换成干净网址重新打开的那个网址
+ipcMain.on('zhixin-post', (e, url) => {
+  if (e.senderFrame === e.sender.mainFrame) postNav.set(e.sender, { url: String(url), at: Date.now() });
+  e.returnValue = 0;
+});
+function cleanNav(wc, e, redirect = false) {
+  if (!e.isMainFrame) return;
+  const clean = cleanUrl(e.url);
+  if (clean === e.url) return;
+  const p = postNav.get(wc);
+  if (p && Date.now() - p.at < 3000 && (redirect || p.url === e.url)) return;
+  e.preventDefault();
+  cleanLoads.set(wc, clean);
+  wc.loadURL(clean).catch(() => {});
 }
 function dlGate(_item, wc) {
   if (!wc || wc.isDestroyed() || !isWeb(wc.getURL())) return 'allow';
@@ -3292,7 +3332,7 @@ app.whenReady().then(() => {
   } else if (SHOT) {
     adblock.useRules('/zhixin-test-ad.\n##.zhixin-test-banner'); // 测试不从网上拿名单, 用两条自己的规则
     // 测试时不真的去搜 (连着搜几次就要验证是不是机器人)
-    if (!process.env.BROWSER_SHOT_SEARCH && !process.env.BROWSER_SHOT_DDGMAIL && !process.env.BROWSER_SHOT_DUCKAI) adblock.setCancelAlso((u) => /^https?:\/\/(([^/]*\.)?duckduckgo\.com|search\.brave\.com)\//i.test(u));
+    if (!process.env.BROWSER_SHOT_SEARCH && !process.env.BROWSER_SHOT_DDGMAIL && !process.env.BROWSER_SHOT_DUCKAI) adblock.setCancelAlso((u) => /^https?:\/\/(([^/]*\.)?duckduckgo\.com|search\.brave\.com|www\.google\.com|lens\.google\.com|www\.bing\.com|search\.yahoo\.com|([^/]*\.)?yandex\.com|www\.perplexity\.ai)\//i.test(u));
   } else {
     adblock.load(ud);
     danger.load({ file: path.join(ud, 'danger.json'), fetch: (u) => net.fetch(u) }); // 12 小时换新的
@@ -3404,7 +3444,7 @@ app.whenReady().then(() => {
       hist: () => hist, marks: () => marks, chromeOpts, danger, translator: () => translator, startTr, stopTr, openTr, sessionData, restoreSession, saveSessionNow, panels: (c) => c.panels, bookmarksChanged,
       adblock, perms: () => perms, fp: () => fp, elb: () => elb, pickElement, unblockEls, siteInfo, tor: () => tor, setTorTest: (fn) => { torTest = fn; }, trFetchOf, openTor, torSes: () => torSes, openPrivate, privateSes: () => privateSes, pwds: () => pwds, consent, fire,
       isDefault, duck: () => duck, favs: () => favs, stats: () => stats, favsChanged, adblockReady: () => adblock.ready(),
-      turtle: () => turtle, stateOf, wenguSes: () => wenguSes, searchEngine, suggestRows, mainMenuItems, mainMenu, closeMenu, mediaAction, duplicateTab, closeMany, openDuckAi, duckQuery, duckAsked,
+      turtle: () => turtle, stateOf, wenguSes: () => wenguSes, searchEngine, setEngine: (k) => { engineStore.data.engine = k; }, suggestRows, mainMenuItems, mainMenu, closeMenu, mediaAction, duplicateTab, closeMany, openDuckAi, duckQuery, duckAsked,
     });
   }
 

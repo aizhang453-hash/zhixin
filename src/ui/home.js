@@ -13,15 +13,38 @@ $('mode-search').textContent = T.modeSearch;
 const setMode = (m) => {
   mode = m;
   for (const b of document.querySelectorAll('#mode button')) b.classList.toggle('on', b.dataset.mode === m);
-  q.placeholder = m === 'ai' ? T.askAi : T.search;
+  q.placeholder = m === 'ai' ? T.askAi.replace('%s', aiOf().who) : T.search;
   if (m === 'ai') hideSuggest();
   q.focus();
 };
 for (const b of document.querySelectorAll('#mode button')) b.addEventListener('click', () => setMode(b.dataset.mode));
+// 「搜索 / 问 AI」跟着设置里的搜索引擎, 每家用自己的 AI (见 tourl.js 的 ENGINES; 用户 2026-12-14 要的)
+function aiOf() {
+  return toUrl.engineOf(engine).ai || null;
+}
+const setEngine = (e) => {
+  engine = e || 'ddg';
+  const ai = aiOf();
+  $('mode').hidden = !ai;
+  if (ai) {
+    $('mode-ai').textContent = ai.label ? T[ai.label] : ai.name;
+    if (mode === 'ai') q.placeholder = T.askAi.replace('%s', ai.who);
+  } else if (mode === 'ai') {
+    mode = 'search';
+    for (const b of document.querySelectorAll('#mode button')) b.classList.toggle('on', b.dataset.mode === 'search');
+    q.placeholder = T.search;
+  }
+};
 q.placeholder = T.search;
 $('f').addEventListener('submit', (e) => {
   e.preventDefault();
-  if (mode === 'ai') {
+  const ai = mode === 'ai' && aiOf();
+  if (ai && ai.url) { // Ask Brave、谷歌 AI 模式、Copilot、Scout: 带上问题打开, 它自己开始答
+    const text = q.value.trim();
+    if (text) location.href = ai.url + encodeURIComponent(text);
+    return;
+  }
+  if (ai) {
     // 交给主程序: 打开 Duck.ai, 问题像 DuckDuckGo 浏览器那样直接交给它, 自动发出去
     Z.ask('duckAi', q.value.trim());
     return;
@@ -255,10 +278,11 @@ if (Z) {
       if (dragId == null) drawFavs();
     }
     if (d && d.editFav != null) openDlg(Number(d.editFav));
+    if (d && d.engine) setEngine(d.engine);
   });
   Z.ask('home').then((info) => {
     if (!info) return;
-    engine = info.engine || 'ddg';
+    setEngine(info.engine);
     favs = info.favs || [];
     max = info.max || max;
     drawFavs();

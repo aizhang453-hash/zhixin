@@ -45,6 +45,7 @@ body.home main {
   padding-bottom: 40px;
 }
 body.home.picking main { margin-top: 12vh; }
+#mode[hidden] { display: none; }
 body.home.picking #mascot, body.home.picking #mode, body.home.picking #favs, body.home.picking #blocked { display: none; }
 
 /* 吉祥物小乌龟 */
