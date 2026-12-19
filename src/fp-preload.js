@@ -10,7 +10,7 @@ if (/^(https?|about|data|blob):$/.test(location.protocol)) {
   if (cfg && cfg.src && (cfg.mode === 'standard' || cfg.mode === 'strict')) {
     try {
       const func = new Function(`return (${cfg.src})`)();
-      contextBridge.executeInMainWorld({ func, args: [{ mode: cfg.mode, seed: cfg.seed }, cfg.src] });
+      contextBridge.executeInMainWorld({ func, args: [{ mode: cfg.mode, seed: cfg.seed, cookie: cfg.cookie || null }, cfg.src] });
     } catch {}
   }
 }

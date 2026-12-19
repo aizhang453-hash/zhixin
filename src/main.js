@@ -112,10 +112,12 @@ let pwds; // 存着的密码
 let duck; // DuckDuckGo 邮箱 (duckmail.js)
 let turtle; // 乌龟播放器的选择 (turtle.js)
 let fp; // 防火的网站 (fireproof.js, fireproof.json): 一键删除时留着登录
+let forget; // 关掉就忘了的网站 (fireproof.js 一样的记法, forget.json)
 let elb; // 网页上拦掉的东西 (elblock.js, elblock.json): 按网站记的 CSS 选择器
 let tor; // Tor 窗口用的 tor 程序 (tor.js)
 let torTest = () => { throw new Error('测试时不跑真的 tor'); }; // 测试换成假的 (本机的小代理)
 let engineStore; // 搜索引擎的选择 (search.json, 设置里选; 默认 DuckDuckGo)
+let bridgeStore; // Tor 网桥 (tor-bridges.json, 设置里选; 默认不用): { mode, custom }
 const searchEngine = () => (engineStore && toUrl.ENGINES[engineStore.data.engine] ? engineStore.data.engine : 'ddg');
 let wenguSes; // 温故单独的存储 (wengu.js)
 let WENGU_DIR; // 温故的文件在哪
@@ -158,6 +160,7 @@ function stateOf(ctx) {
       loading: t.view.webContents.isLoading(),
       pair: t.pair || null,
       pinned: !!t.pinned,
+      asleep: !!t.asleep,
       // 喇叭: 在出声就显示, 静音了显示打叉的喇叭
       sound: t.view.webContents.isAudioMuted() ? 'muted' : t.view.webContents.isCurrentlyAudible() ? 'on' : null,
     })),
@@ -169,6 +172,7 @@ function stateOf(ctx) {
     insecure: notSecure(wc.getURL()),
     starred: !!marks.find(wc.getURL()),
     tr: trShown(activeTab(ctx)),
+    onion: activeTab(ctx).onion && isWeb(wc.getURL()) ? (ctx.tor ? 'here' : 'tor') : null,
     // 无痕、Tor 窗口里书签栏只放存好的图标 (data:): 网址的图标工具栏会直接去网站拿, 不经过无痕的 session 和 Tor
     bm: bmShown() ? marks.children().map(({ id, title, icon, folder }) => ({ id, title, icon: ctx.private && !/^data:/i.test(icon || '') ? null : icon, folder: !!folder })) : null,
     loading: wc.isLoading(),
@@ -421,7 +425,7 @@ function addTab(ctx, url = HOME_URL, { background = false, after = null, at = nu
       ? { preload: path.join(__dirname, 'wengu-preload.js'), session: wenguSes }
       : { preload: path.join(__dirname, 'page-preload.js'), session: ctx.ses, nodeIntegrationInSubFrames: true },
   });
-  const tab = { id: nextTabId++, view, icon: null, full: false, restoring: !!restore };
+  const tab = { id: nextTabId++, view, icon: null, full: false, restoring: !!restore, seenAt: Date.now() };
   if (isW) tab.wengu = true;
   if (pinned) tab.pinned = true;
   let i = ctx.tabs.length;
@@ -453,10 +457,83 @@ function addTab(ctx, url = HOME_URL, { background = false, after = null, at = nu
 function selectTab(ctx, id) {
   const tab = ctx.tabs.find((t) => t.id === id);
   if (!tab) return;
+  const now = Date.now();
+  const before = activeTab(ctx);
+  for (const t of [before, before && partnerOf(ctx, before), tab, partnerOf(ctx, tab)]) {
+    if (!t) continue;
+    t.seenAt = now; // 什么时候还在看 (睡着的标签挑很久没看的)
+    if (t !== before || t === tab) wakeTab(t);
+  }
   ctx.active = id;
   layout(ctx);
   tab.view.webContents.focus();
   send(ctx);
+}
+
+// ---- 内存紧的时候让后台标签睡着 (像 Chrome 的「节省内存」、Brave、DuckDuckGo): 很久没看的标签把网页那边的程序关掉,
+// 标签、后退记录都留着, 点回来时重新打开。正在看的、分屏另一边的、正在出声的、温故、填了字没提交的、跟别的网页共用一个程序的都不睡 ----
+const SLEEP_IDLE = 10 * 60 * 1000; // 至少这么久没看
+const SLEEP_WORLD = 1014; // 看有没有填了字的小程序跑在单独的小世界里, 网页碰不到
+function memoryPressure() {
+  return new Promise((resolve) => {
+    if (process.platform === 'darwin') { // 苹果电脑自己的「内存压力」: 1 正常, 2 紧, 4 很紧
+      require('child_process').execFile('/usr/sbin/sysctl', ['-n', 'kern.memorystatus_vm_pressure_level'], (e, out) => {
+        const n = Number(String(out).trim());
+        resolve(e ? 'normal' : n >= 4 ? 'critical' : n >= 2 ? 'warn' : 'normal');
+      });
+      return;
+    }
+    const os = require('os');
+    const free = os.freemem() / os.totalmem();
+    resolve(free < 0.05 ? 'critical' : free < 0.1 ? 'warn' : 'normal');
+  });
+}
+const TYPED = `(() => [...document.querySelectorAll('input, textarea')].some((e) => !['hidden', 'submit', 'button', 'reset', 'image', 'checkbox', 'radio', 'file'].includes(e.type) && e.value !== e.defaultValue))()`;
+async function sleepTab(tab) {
+  const wc = tab.view.webContents;
+  if (tab.asleep || wc.isDestroyed()) return false;
+  const pid = wc.getOSProcessId();
+  if (!pid || webContents.getAllWebContents().some((o) => o !== wc && !o.isDestroyed() && o.getOSProcessId() === pid)) return false; // 一起关了别的网页也没了
+  const typed = await wc.executeJavaScriptInIsolatedWorld(SLEEP_WORLD, [{ code: TYPED }]).catch(() => true);
+  if (typed || tab.asleep || wc.isDestroyed() || shownTabs().has(tab)) return false;
+  tab.asleep = true;
+  wc.forcefullyCrashRenderer();
+  const ctx = [...windows.values()].find((c) => c.tabs.includes(tab));
+  if (ctx) send(ctx);
+  return true;
+}
+function wakeTab(tab) {
+  if (!tab?.asleep) return;
+  tab.asleep = false;
+  if (!tab.view.webContents.isDestroyed()) tab.view.webContents.reload(); // 在新的程序里重新打开 (后退记录还在)
+}
+function shownTabs() {
+  const out = new Set();
+  for (const c of windows.values()) {
+    const a = activeTab(c);
+    if (a) out.add(a);
+    const p = a && partnerOf(c, a);
+    if (p) out.add(p);
+  }
+  return out;
+}
+// level: 测试时直接给 ('warn' / 'critical'); 返回这次让几个睡着了
+async function sleepCheck(level = null) {
+  const lv = level || (await memoryPressure());
+  if (lv === 'normal') return 0;
+  const now = Date.now();
+  const shown = shownTabs();
+  const list = allTabs().filter((t) => {
+    const wc = t.view.webContents;
+    return !t.asleep && !shown.has(t) && !t.wengu && !t.full && !wc.isDestroyed() && isWeb(wc.getURL()) && now - (t.seenAt || 0) > SLEEP_IDLE
+      && !wc.isCurrentlyAudible() && !wc.isDevToolsOpened() && !wc.isBeingCaptured() && !wc.isLoading();
+  }).sort((a, b) => a.seenAt - b.seenAt); // 最久没看的先睡
+  let n = 0;
+  for (const t of list) {
+    if (n >= (lv === 'critical' ? 5 : 2)) break;
+    if (await sleepTab(t)) n++;
+  }
+  return n;
 }
 
 // ---- 找回关掉的标签页和窗口 (Chrome 那样一次找回一个, 先找回最后关的) ----
@@ -519,6 +596,7 @@ function dropTab(ctx, tab) {
   ctx.tabs.splice(ctx.tabs.indexOf(tab), 1);
   ctx.win.contentView.removeChildView(tab.view);
   tab.view.webContents.close();
+  forgetSoon();
 }
 
 function stepTab(ctx, step) {
@@ -711,7 +789,13 @@ function wireTab(ctx, tab) {
     tab.visit = hist.add(url, '', null);
   };
   wc.on('did-navigate', (_e, url, code) => {
+    tab.asleep = false; // 睡着的标签被打开了别的网页: 醒了
     applyElBlocks(tab, url);
+    forgetSeen(ctx, url);
+    forgetSoon(); // 从要忘的网站换到别处: 这个网站没有标签开着就删
+    const hint = onionHint.get(wc.id);
+    onionHint.delete(wc.id);
+    tab.onion = hint && hint.url === url ? hint.onion : null;
     if (tab.torFrom && !isPage(url, 'tor.html')) { // Tor 连上了换过来的: 连接页不留在后退记录里
       tab.torFrom = false;
       const h = wc.navigationHistory;
@@ -780,6 +864,7 @@ function wireTab(ctx, tab) {
   // 网页崩溃了 (或者被系统、活动监视器停掉了): Electron 自己也只剩一片白, 换成提示页, 点「重新加载」再开
   wc.on('render-process-gone', (_e, d) => {
     closeHung(tab);
+    if (tab.asleep) return; // 我们让它睡着的 (省内存), 不是崩了
     if (d.reason === 'clean-exit' || quitting || wc.isDestroyed()) return;
     const url = wc.getURL();
     if (isPage(url, 'error.html')) return; // 提示页自己都开不了, 别一直试
@@ -1764,7 +1849,22 @@ ipcMain.handle('page', async (e, action, arg) => {
   }
   if (isPage(url, 'settings.html')) {
     const where = tabOfWc(e.sender);
-    if (action === 'get') return { turtle: turtle.values().mode, bar: marks.bar, isDefault: isDefault(), mac, engine: searchEngine(), engines: Object.entries(toUrl.ENGINES).map(([key, e]) => ({ key, name: e.name })) };
+    if (action === 'get') {
+      return {
+        turtle: turtle.values().mode, bar: marks.bar, isDefault: isDefault(), mac, engine: searchEngine(), engines: Object.entries(toUrl.ENGINES).map(([key, e]) => ({ key, name: e.name })),
+        bridges: { mode: createTor.BRIDGE_MODES.includes(bridgeStore.data.mode) ? bridgeStore.data.mode : 'off', custom: String(bridgeStore.data.custom || '') },
+      };
+    }
+    if (action === 'bridges') {
+      const mode = createTor.BRIDGE_MODES.includes(arg?.mode) ? arg.mode : 'off';
+      const custom = String(arg?.custom || '').slice(0, 20000);
+      if (mode === bridgeStore.data.mode && custom === (bridgeStore.data.custom || '')) return true;
+      bridgeStore.data = { mode, custom };
+      bridgeStore.save();
+      tor.stop(); // 换了网桥, tor 照新的重新连 (正连着一半的那次作废)
+      if ([...windows.values()].some((c) => c.tor)) startTor();
+      return true;
+    }
     if (action === 'engine') {
       if (!toUrl.ENGINES[arg]) return false;
       engineStore.data.engine = arg;
@@ -2158,6 +2258,44 @@ function httpFallback(wc, url) {
   return true;
 }
 
+// ---- 网站有 .onion 版 (像 Tor 浏览器、Brave): 网站在 https 网页上用 Onion-Location 响应头或 <meta http-equiv> 说出 .onion 地址,
+// 地址栏里出一个「.onion 版」按钮; 平常窗口点了在 Tor 窗口里开, Tor 窗口里点了就在这个标签换过去。不自己跳过去 ----
+function onionOf(pageUrl, value) {
+  try {
+    const page = new URL(pageUrl);
+    if (page.protocol !== 'https:' || page.hostname.endsWith('.onion')) return null;
+    const u = new URL(String(value).trim());
+    if (!/^https?:$/.test(u.protocol) || !/\.onion$/i.test(u.hostname) || u.username || u.password) return null;
+    return u.href;
+  } catch {
+    return null;
+  }
+}
+const onionHint = new Map(); // webContents 编号 → { url, onion } (响应头先到, did-navigate 时放进标签)
+function onionHeaders(d) {
+  if (!d.webContentsId) return;
+  const h = Object.entries(d.responseHeaders || {}).find(([k]) => k.toLowerCase() === 'onion-location');
+  const onion = h ? onionOf(d.url, [].concat(h[1])[0]) : null;
+  if (onion) onionHint.set(d.webContentsId, { url: d.url, onion });
+  else onionHint.delete(d.webContentsId);
+}
+adblock.setHeaderWatch(onionHeaders);
+ipcMain.on('zhixin-onion', (e, value) => {
+  const where = tabOfWc(e.sender);
+  if (!where || e.senderFrame !== e.sender.mainFrame) return;
+  const onion = onionOf(e.senderFrame.url, value);
+  if (!onion || where.tab.onion === onion) return;
+  where.tab.onion = onion;
+  send(where.ctx);
+});
+function openOnion(ctx) {
+  const tab = activeTab(ctx);
+  const url = tab?.onion;
+  if (!url) return;
+  if (ctx.tor) loadIn(ctx, tab, url);
+  else openTor(url);
+}
+
 function setupSession(ses, p, count = false) {
   permsOf.set(ses, p);
   // 网站自己从 https 跳回同一个网站的 http: 这个网站用 http (不然换过去又跳回来, 一直转)
@@ -2316,6 +2454,7 @@ function siteInfo(ctx) {
     ads: !adblock.isPaused(url, ctx.ses),
     perms: permsOf.get(ctx.ses).list(origin).map(({ kind, value }) => ({ kind, on: value === 'allow' })),
     blocked: elb.list(url).length,
+    forget: ctx.private ? null : forget.has(url), // 无痕、Tor 窗口本来就不留, 不给这个开关
   };
 }
 
@@ -2329,7 +2468,7 @@ function openSite(ctx, rect) {
   if (!info) return;
   const a = ctx.addr || { left: 150, bottom: 76 };
   const x = Math.round(Number(rect?.left) || a.left);
-  showPanel(ctx, p, { x, y: Math.round(Number(rect?.bottom) || a.bottom) + 6, width: PERM_W, height: 74 + (1 + info.perms.length + (info.blocked ? 1 : 0)) * 40 });
+  showPanel(ctx, p, { x, y: Math.round(Number(rect?.bottom) || a.bottom) + 6, width: PERM_W, height: 74 + (1 + info.perms.length + (info.blocked ? 1 : 0) + (info.forget != null ? 1 : 0)) * 40 });
   tellPanel(p, info, true);
 }
 
@@ -2363,6 +2502,7 @@ function mainMenuItems(ctx, rect) {
     { label: m.newWindow, ...acc('CmdOrCtrl+N'), click: () => createWindow() },
     { label: T.newPrivate, ...acc('CmdOrCtrl+Shift+N'), click: () => createWindow({ priv: true }) },
     { label: T.newTor, ...acc('CmdOrCtrl+Alt+N'), click: () => openTor(null, { newWindow: true }) },
+    ...(ctx.tor ? [{ label: T.newCircuit, enabled: tor.state().status === 'ready', click: () => newTorCircuit(ctx) }] : []),
     sep,
     { type: 'zoom', label: T.zoom }, // 一行: 缩放  −  100%  +  全屏 (点 − + 菜单不关)
     sep,
@@ -2639,6 +2779,44 @@ ipcMain.handle('tr-run', async (e, items) => {
   return translator.run(tab.tr.from, tab.tr.to, clean);
 });
 
+// ---- 关掉就忘了这个网站 (像 Brave「关闭网站时忘记我」): 网站设置里打开。这个网站的标签全关了 (或都换到别的网站),
+// 它的 Cookie 和存的东西就删掉 (= 退出登录); 打开程序时也删一遍 (上次没来得及删的)。历史记录、书签、密码不动。只管平常窗口 ----
+const forgetDirty = new Map(); // 网站 → 打开过的网址 (还没删)
+let forgetTimer = null;
+function openSitesNow() {
+  const out = new Set();
+  for (const c of windows.values()) {
+    if (c.private) continue;
+    for (const t of c.tabs) {
+      const s = !t.view.webContents.isDestroyed() && createFireproof.siteOf(t.view.webContents.getURL());
+      if (s) out.add(s);
+    }
+  }
+  return out;
+}
+function forgetSeen(ctx, url) {
+  if (ctx.private || !forget?.has(url)) return;
+  const site = createFireproof.siteOf(url);
+  if (!forgetDirty.has(site)) forgetDirty.set(site, new Set());
+  forgetDirty.get(site).add(url);
+}
+function forgetSoon() {
+  if (!forgetDirty.size) return;
+  clearTimeout(forgetTimer);
+  forgetTimer = setTimeout(forgetSweep, 1500);
+}
+const forgetSite = (site, urls = []) => session.defaultSession.clearData({ origins: createFireproof.originsFor([site], [...hist.all().map((h) => h.url), ...urls]) }).catch(() => {});
+async function forgetSweep() {
+  const open = openSitesNow();
+  const jobs = [];
+  for (const [site, urls] of forgetDirty) {
+    if (open.has(site)) continue;
+    forgetDirty.delete(site);
+    if (forget.list().includes(site)) jobs.push(forgetSite(site, [...urls]));
+  }
+  await Promise.all(jobs);
+}
+
 function siteChange(ctx, action, arg) {
   const wc = pageOf(ctx);
   const url = wc.getURL();
@@ -2649,6 +2827,15 @@ function siteChange(ctx, action, arg) {
     wc.reload();
   } else if (action === 'perm' && arg) {
     permsOf.get(ctx.ses).set(origin, String(arg.kind), arg.on ? 'allow' : 'block');
+  } else if (action === 'forget' && !ctx.private) {
+    if (arg) {
+      forget.add(url);
+      forgetSeen(ctx, url);
+    } else {
+      const site = createFireproof.siteOf(url);
+      forget.remove(site);
+      forgetDirty.delete(site);
+    }
   } else if (action === 'unblock') {
     unblockEls(url);
     const info = siteInfo(ctx);
@@ -2753,11 +2940,27 @@ function fpFor(ses, url) {
   const strict = !!torSes && ses === torSes;
   return { mode: strict ? 'strict' : 'standard', seed: fpSeed(ses, site), src: FP_SRC };
 }
+// 别的网站来的脚本写的 Cookie 最多留 7 天 (fp-farble.js 那段); 照 DuckDuckGo 的例外: 这几处限了会登录、付款不了
+const COOKIE_MAX_AGE = 7 * 24 * 3600;
+const COOKIE_EXEMPT = ['accounts.google.com', 'pay.google.com', 'payments.google.com', 'docs.google.com'];
+function cookieCapFor(href, topUrl) {
+  try {
+    const u = new URL(href);
+    if (!/^https?:$/.test(u.protocol)) return null;
+    const hosts = [u.hostname, new URL(topUrl).hostname];
+    if (hosts.some((h) => COOKIE_EXEMPT.some((d) => h === d || h.endsWith('.' + d)))) return null;
+    return { site: createFireproof.siteOf(href) || u.hostname, maxAge: COOKIE_MAX_AGE };
+  } catch {
+    return null;
+  }
+}
 // 注意: e.returnValue 一填就回过去了, 只能填一次
 function fpConfig(e, href, isTop) {
   // 小框里的按最外层的网站算 (同一个跟踪器嵌在不同网站里, 拿到的也不一样)
   const url = isTop ? String(href) : e.senderFrame?.top?.url || e.sender.getURL();
-  return fpFor(e.sender.session, url);
+  const cfg = fpFor(e.sender.session, url);
+  if (cfg.mode !== 'off') cfg.cookie = cookieCapFor(String(href), url); // Cookie 是写给这个网页 (小框) 自己的网站的
+  return cfg;
 }
 // service worker: 开始跑时接上它的传话, 按它管的网址 (scope) 算
 const fpWorkers = new WeakSet();
@@ -2828,6 +3031,15 @@ function torChanged(state) {
     if (!c.tor) continue;
     for (const t of c.tabs) if (isPage(t.view.webContents.getURL(), 'tor.html')) t.view.webContents.send('page', { tor: state });
   }
+}
+// 换一条新线路 (像 Tor 浏览器、Brave): tor 以后的新连接都换新线路, 已经连着的断掉, 正在看的网页重新打开 (就走新线路了)
+async function newTorCircuit(ctx) {
+  if (!ctx?.tor || !torSes) return false;
+  if (!(await tor.newCircuit())) return false;
+  await torSes.closeAllConnections().catch(() => {});
+  const tab = activeTab(ctx);
+  if (tab && isWeb(tab.view.webContents.getURL())) tab.view.webContents.reload();
+  return true;
 }
 function torClosed() {
   if (!torSes || [...windows.values()].some((c) => c.tor)) return;
@@ -3187,6 +3399,7 @@ function createWindow({ restore = null, priv = false, tor: isTor = false, url = 
       if (!p.view.webContents.isDestroyed()) p.view.webContents.close();
     }
     ctx.tabs = [];
+    forgetSoon();
   });
 
   if (SHOT) win.webContents.on('console-message', (e) => { if (e.level !== 'info' && e.level !== 'debug') console.log('工具栏', e.level, e.message, e.lineNumber); });
@@ -3224,6 +3437,7 @@ ipcMain.on('nav', (e, action, text) => {
   if (action === 'go') go(ctx, text);
   else if (['back', 'fwd', 'reload', 'stop', 'home', 'wengu', 'actualSize'].includes(action)) commands[action](ctx);
   else if (action === 'fire') fire(ctx);
+  else if (action === 'onion') openOnion(ctx);
 });
 
 ipcMain.on('tab', (e, action, arg) => {
@@ -3472,14 +3686,17 @@ app.whenReady().then(() => {
   const favStore = jsonFile(path.join(ud, 'favorites.json'), {});
   const turtleStore = jsonFile(path.join(ud, 'turtle.json'), {}, 0);
   engineStore = jsonFile(path.join(ud, 'search.json'), {}, 0);
+  bridgeStore = jsonFile(path.join(ud, 'tor-bridges.json'), {}, 0);
   fp = createFireproof(jsonFile(path.join(ud, 'fireproof.json'), {}, 0));
+  forget = createFireproof(jsonFile(path.join(ud, 'forget.json'), {}, 0));
   elb = createElBlock(jsonFile(path.join(ud, 'elblock.json'), {}, 0));
   const torNet = session.fromPartition('zhixin-tor-download'); // 下载 tor 程序: 只在内存里, 不带网站的登录信息
   tor = createTor({
     dir: path.join(ud, 'tor'),
     fetch: (u) => torNet.fetch(u),
     onState: torChanged,
-    command: SHOT ? (port) => torTest(port) : null, // 测试时绝不下载、不跑真的 tor
+    bridges: () => bridgeStore.data,
+    command: SHOT ? (port, c) => torTest(port, c) : null, // 测试时绝不下载、不跑真的 tor
   });
   turtle = createTurtle(turtleStore);
   const statStore = jsonFile(path.join(ud, 'blocked.json'), {}, 10000);
@@ -3529,6 +3746,8 @@ app.whenReady().then(() => {
   // 已经是默认浏览器了, 菜单里这一项变灰
   const appMenu = mac && Menu.getApplicationMenu().items[0].submenu;
   if (appMenu) appMenu.on('menu-will-show', () => { appMenu.getMenuItemById('setDefault').enabled = !isDefault(); });
+  for (const site of forget.list()) forgetSite(site); // 上次没来得及删的 (直接退出了): 在恢复标签以前删
+  if (!SHOT) setInterval(() => sleepCheck().catch(() => {}), 60 * 1000); // 每分钟看一次内存紧不紧
   const last = SHOT ? [] : restoreSession(sessionStore.data);
   ready = true;
   const early = incoming.splice(0); // 是点了链接才打开的知新: 没有上次的标签就直接开那个链接
@@ -3541,7 +3760,7 @@ app.whenReady().then(() => {
       pageMenu, popupMenu, openFind, toggleDownloads, dl, activeTab,
       hist: () => hist, marks: () => marks, chromeOpts, danger, translator: () => translator, startTr, stopTr, openTr, sessionData, restoreSession, saveSessionNow, panels: (c) => c.panels, bookmarksChanged,
       forgetGesture: (wc) => lastGesture.delete(wc), httpsUp, makePassword,
-      adblock, perms: () => perms, fp: () => fp, elb: () => elb, pickElement, unblockEls, siteInfo, tor: () => tor, setTorTest: (fn) => { torTest = fn; }, trFetchOf, openTor, torSes: () => torSes, openPrivate, privateSes: () => privateSes, pwds: () => pwds, consent, fire,
+      adblock, perms: () => perms, fp: () => fp, elb: () => elb, pickElement, unblockEls, siteInfo, tor: () => tor, newTorCircuit, onionHeaders, forget: () => forget, forgetSweep, siteChange, sleepCheck, sleepTab, tabTitle, setTorTest: (fn) => { torTest = fn; }, trFetchOf, openTor, torSes: () => torSes, openPrivate, privateSes: () => privateSes, pwds: () => pwds, consent, fire,
       isDefault, duck: () => duck, favs: () => favs, stats: () => stats, favsChanged, adblockReady: () => adblock.ready(),
       turtle: () => turtle, stateOf, wenguSes: () => wenguSes, searchEngine, setEngine: (k) => { engineStore.data.engine = k; }, suggestRows, mainMenuItems, mainMenu, closeMenu, mediaAction, duplicateTab, closeMany, openDuckAi, duckQuery, duckAsked,
     });

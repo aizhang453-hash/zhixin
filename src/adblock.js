@@ -23,6 +23,7 @@ let pausedStore = null;
 let cancelAlso = null; // 测试用: 这些网址也挡掉
 let guard = null; // 危险网站: 给 true 就挡掉 (main.js 换成警告页)
 let upgrade = null; // http:// 的网页先试 https:// (main.js 给; 给网址就换成它)
+let headerWatch = null; // 网页 (最外层) 的响应头给 main.js 看一眼 (Onion-Location)
 
 const hostOf = (url) => {
   try {
@@ -59,6 +60,7 @@ function attach(session, { onBlocked } = {}) {
     });
   });
   session.webRequest.onHeadersReceived({ urls: ['<all_urls>'] }, (d, cb) => {
+    if (d.resourceType === 'mainFrame') headerWatch?.(d);
     if (!blocker || (d.resourceType !== 'mainFrame' && d.resourceType !== 'subFrame')) return cb({});
     if (isPaused(d.resourceType === 'mainFrame' ? d.url : d.webContents?.getURL() || '', session)) return cb({});
     blocker.onHeadersReceived(d, cb);
@@ -144,6 +146,9 @@ module.exports = {
   },
   setUpgrade(fn) {
     upgrade = fn;
+  },
+  setHeaderWatch(fn) {
+    headerWatch = fn;
   },
   setGuard(fn) {
     guard = fn;

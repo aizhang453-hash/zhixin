@@ -24,6 +24,7 @@ panel.on((d) => {
   rows.textContent = '';
   row('shield', T.blockAds, d.ads, (on) => panel.send('ads', on));
   for (const p of d.perms) row(p.kind, T.kind[p.kind], p.on, (on) => panel.send('perm', { kind: p.kind, on }));
+  if (d.forget != null) row('forget', T.forgetSite, d.forget, (on) => panel.send('forget', on));
   if (d.blocked) { // 右键拦掉过这个网站上的东西: 一下子全恢复
     const r = document.createElement('div');
     r.className = 'opt';

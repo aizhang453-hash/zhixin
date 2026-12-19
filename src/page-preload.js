@@ -27,6 +27,14 @@ if (top && /^https?:$/.test(location.protocol)) {
   }, true);
 }
 
+// ---- 网站说它有 .onion 版 (<meta http-equiv="onion-location" content="http://….onion/…">; 响应头那种主程序自己看): 告诉主程序, 地址栏里给个按钮 ----
+if (top && location.protocol === 'https:') {
+  addEventListener('DOMContentLoaded', () => {
+    const m = [...document.querySelectorAll('head meta[http-equiv]')].find((x) => x.httpEquiv.toLowerCase() === 'onion-location');
+    if (m?.content) ipcRenderer.send('zhixin-onion', String(m.content).trim().slice(0, 2000));
+  }, { once: true });
+}
+
 // ---- 记住密码 (只在网上的网页里; 这段代码跑在网页看不见的地方, 网页自己的程序碰不到) ----
 // 提交登录表单时把用户名和密码交给主程序 (主程序问你存不存);
 // 点进用户名或密码框时告诉主程序框在哪 (存过的话主程序在框下面列出来, 你点了才填)。

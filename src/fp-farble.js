@@ -6,6 +6,7 @@
 // 网站读画布、WebGL、声音这些数据时掺一点点杂音 (看不出、听不出), CPU 核数报 2 到真的之间, 内存报 4 到真的之间;
 // 语言只给第一个、设备列表换顺序、不给 WebGPU 的显卡名字、朗读的声音多一个假的 (这几样照 Brave 平常那档);
 // 每个网站不一样、每次打开程序不一样、平常和无痕和 Tor 窗口也不一样 → 网站没法靠这些数据跨网站认出你。
+// 另外 (不算防指纹, 顺便放在这里): 别的网站来的脚本写的 Cookie 最多留 7 天。
 // Tor 窗口是最严的一档 (cfg.mode 'strict'): 再报假的核数、内存、屏幕大小 (网页问屏幕的媒体查询也改)、不给显卡名字、电池。
 // 管不着的: 网站自己的后台小程序 (普通网址的 worker)、用字体量宽度认电脑、只写在样式 (CSS) 里的屏幕判断、懂行的网站能看出被动过手脚。
 // G: 在哪个窗口 (或 worker) 里换; 网页抢先拿空白小框里的东西时, 也在那个小框里换一遍 (shared 是同一套「哪些是换过的」记录)。
@@ -307,6 +308,72 @@ function farble(cfg, src, G = globalThis, shared = null) {
       });
     }
   }
+  // ---- 别的网站来的脚本写的 Cookie 最多留 7 天 (照 DuckDuckGo、Safari): 跟踪脚本常在你看的网站上写一个留一两年的编号 ----
+  // cfg.cookie = { site: 这个网页的网站, maxAge: 秒 }; 写的时候往上看是谁在写 (调用的那串里有别的网站的脚本就算), 留得比 maxAge 久就改成 maxAge
+  const ck = cfg.cookie;
+  if (ck && ck.site && win && has('Document')) {
+    const site = String(ck.site).toLowerCase();
+    const maxAge = Number(ck.maxAge) || 604800;
+    const sameSite = (host) => host === site || host.endsWith('.' + site);
+    const fromOtherSite = () => {
+      const E = G.Error;
+      const lim = E.stackTraceLimit;
+      let stack = '';
+      try {
+        E.stackTraceLimit = 50;
+        stack = String(new E().stack || '');
+      } catch {
+      } finally {
+        E.stackTraceLimit = lim;
+      }
+      for (const m of stack.matchAll(/\bhttps?:\/\/([^/\s:)]+)/g)) if (!sameSite(m[1].toLowerCase())) return true;
+      return false;
+    };
+    // 「名字=值; max-age=…; expires=…; path=/」 留得太久: 去掉 expires、max-age, 换成 max-age=7 天; 关了网站就没的 (都没写) 不动
+    const capped = (str) => {
+      const parts = String(str).split(';');
+      let age = null;
+      let exp = null;
+      for (const p of parts.slice(1)) {
+        const i = p.indexOf('=');
+        const k = (i < 0 ? p : p.slice(0, i)).trim().toLowerCase();
+        const v = i < 0 ? '' : p.slice(i + 1).trim();
+        if (k === 'max-age' && /^-?\d+$/.test(v)) age = Number(v);
+        else if (k === 'expires') {
+          const t = Date.parse(v);
+          if (!Number.isNaN(t)) exp = (t - Date.now()) / 1000;
+        }
+      }
+      const life = age != null ? age : exp;
+      if (life == null || life <= maxAge) return null;
+      const keep = parts.filter((p, i) => i === 0 || !/^\s*(max-age|expires)\s*(=|$)/i.test(p));
+      return keep.join(';') + '; max-age=' + maxAge;
+    };
+    const D = G.Document.prototype;
+    const cd = Object.getOwnPropertyDescriptor(D, 'cookie');
+    if (cd && cd.set) {
+      Object.defineProperty(D, 'cookie', {
+        ...cd,
+        set: proxy(cd.set, {
+          apply: (t, self, args) => {
+            const c = args.length ? capped(args[0]) : null;
+            return Reflect.apply(t, self, c != null && fromOtherSite() ? [c] : args);
+          },
+        }),
+      });
+    }
+    // 新的 cookieStore.set({ name, value, expires: 毫秒 }) 也一样
+    if (has('CookieStore')) {
+      wrap(G.CookieStore.prototype, 'set', (t, self, args) => {
+        const o = args[0];
+        if (o && typeof o === 'object' && typeof o.expires === 'number' && o.expires - Date.now() > maxAge * 1000 && fromOtherSite()) {
+          return Reflect.apply(t, self, [{ ...o, expires: Date.now() + maxAge * 1000 }, ...args.slice(1)]);
+        }
+        return Reflect.apply(t, self, args);
+      });
+    }
+  }
+
   // ---- 空白小框 (about:blank、srcdoc): 网页能抢先从里面拿没换过的东西, 网页一碰到小框就在里面也换一遍 ----
   // (小框打开真的网址时网页的放进去的那套会管, 不重复换: 只管 about: 开头的, 每个小框的那一套只换一次)
   if (win && has('HTMLIFrameElement')) {

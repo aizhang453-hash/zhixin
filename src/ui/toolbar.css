@@ -335,6 +335,25 @@ body.resizing { cursor: col-resize; }
 #tr[hidden] { display: none; }
 #tr svg { width: 17px; height: 17px; stroke-width: 1.6; }
 #tr.on { color: var(--accent); }
+#onion {
+  display: flex;
+  align-items: center;
+  height: 22px;
+  width: auto;
+  padding: 0 8px 0 5px;
+  gap: 3px;
+  border-radius: 7px;
+  color: #7d4698;
+  background: color-mix(in srgb, #7d4698 12%, transparent);
+  font: inherit;
+  font-size: 12px;
+}
+#onion[hidden] { display: none; }
+#onion svg { width: 15px; height: 15px; stroke-width: 1.6; }
+@media (prefers-color-scheme: dark) {
+  #onion { color: #c9a3e0; background: color-mix(in srgb, #c9a3e0 16%, transparent); }
+}
+body.tor #onion { color: #d9c2f0; background: rgba(217, 194, 240, 0.14); }
 #zoom {
   height: 22px;
   width: auto;
@@ -455,3 +474,6 @@ body.private.tor {
   --accent: #c4a7ff;
 }
 body.tor #private-mark { color: var(--accent); }
+
+/* 内存紧时睡着的标签 (点回来重新打开): 图标和名字淡一点 */
+.tab.asleep:not(.lit) .icon, .tab.asleep:not(.lit) .title { opacity: 0.5; }

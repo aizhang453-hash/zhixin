@@ -133,6 +133,7 @@ function renderTabs(s) {
     el.classList.toggle('lit', t.id === s.active || (t.pair != null && t.pair === s.active));
     el.classList.toggle('split', !!t.pair);
     el.classList.toggle('pinned', !!t.pinned);
+    el.classList.toggle('asleep', !!t.asleep); // 省内存睡着了: 图标和名字淡一点
     el.classList.toggle('split-l', !!left);
     el.classList.toggle('split-r', !!t.pair && !left);
     el.dataset.pair = t.pair || '';
@@ -316,6 +317,8 @@ browser.onState((s) => {
   starBtn.hidden = !s.starable;
   siteBtn.hidden = !s.starable;
   insecureTag.hidden = !s.insecure;
+  onionBtn.hidden = !s.onion;
+  onionBtn.title = s.onion === 'here' ? T.onionHere : T.onionTor;
   trBtn.hidden = !s.tr;
   trBtn.classList.toggle('on', !!s.tr?.on);
   addr.style.paddingLeft = s.starable ? `${siteBtn.offsetWidth + 10}px` : '';
@@ -325,6 +328,11 @@ browser.onState((s) => {
   renderBookmarks(s.bm);
   showUrl();
 });
+
+// ---- 地址栏右边的「.onion 版」: 网站说它有 .onion 地址时出来 ----
+const onionBtn = document.getElementById('onion');
+onionBtn.querySelector('span').textContent = T.onion;
+onionBtn.addEventListener('click', () => browser.cmd('onion'));
 
 // ---- 地址栏右边的「翻译此页」 ----
 const trBtn = document.getElementById('tr');

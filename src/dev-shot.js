@@ -203,7 +203,7 @@ module.exports = async function shoot(dir, ctx, f) {
       else f.go(process.env.BROWSER_SHOT_URL);
       await settle();
       await wait(1500);
-      console.log('打开后的网址:', f.pageOf(ctx).getURL());
+      console.log('打开后的网址:', f.pageOf(ctx).getURL(), '.onion 版:', ctx.tabs.find((t) => t.id === ctx.active)?.onion || '没有');
       const look = `(() => { const v = document.querySelector('video'); if (!v) return 'no video';
         const q = v.getVideoPlaybackQuality();
         return JSON.stringify({ t: +v.currentTime.toFixed(1), dur: +(v.duration || 0).toFixed(0), rs: v.readyState, paused: v.paused, w: v.videoWidth, err: v.error && (v.error.code + ' ' + v.error.message),
@@ -405,6 +405,14 @@ module.exports = async function shoot(dir, ctx, f) {
     const os = require('os');
     const { session: S2 } = require('electron');
     const FP_PAGE = '<!doctype html><meta charset="utf-8"><title>fp</title><h1>fp</h1>';
+    // 别的网站来的脚本写 Cookie (一年): 最多留 7 天; 网站自己写的照旧
+    const YEAR = 'Date.now() + 365 * 864e5';
+    const COOKIE_3P = `document.cookie = 'trk=1; max-age=31536000; path=/';
+      document.cookie = 'trk3=1; expires=' + new Date(${YEAR}).toUTCString() + '; path=/';
+      document.cookie = 'trks=1; path=/';
+      window.p3 = window.cookieStore ? cookieStore.set({ name: 'trk2', value: '1', expires: ${YEAR} }) : Promise.resolve();`;
+    const COOKIE_PAGE = `<!doctype html><meta charset="utf-8"><title>cookie</title><script src="https://fp-b.test/3p.js"></script>
+      <script>document.cookie = 'own=1; expires=' + new Date(${YEAR}).toUTCString() + '; path=/'; document.cookie = 'own2=1; max-age=31536000; path=/';</script>`;
     // 后台小程序里画一块颜色、读出来, 报回核数和像素 (跟网页里读的比)
     const PIX = `const px = () => { const c = new OffscreenCanvas(100, 100); const x = c.getContext('2d'); x.fillStyle = 'rgb(10,20,30)'; x.fillRect(0, 0, 100, 100);
       const d = x.getImageData(0, 0, 100, 100).data; let changed = 0, hash = 0;
@@ -421,6 +429,8 @@ module.exports = async function shoot(dir, ctx, f) {
       const u = new URL(req.url);
       if (!/^fp-[ab]\.test$/.test(u.hostname)) return ses.fetch(req, { bypassCustomProtocolHandlers: true });
       if (u.pathname === '/sw.js') return new Response(SW, { headers: { 'content-type': 'text/javascript' } });
+      if (u.pathname === '/3p.js') return new Response(COOKIE_3P, { headers: { 'content-type': 'text/javascript' } });
+      if (u.pathname === '/cookie') return new Response(COOKIE_PAGE, { headers: { 'content-type': 'text/html; charset=utf-8' } });
       return new Response(FP_PAGE, { headers: { 'content-type': 'text/html; charset=utf-8' } });
     });
     handle(S2.defaultSession);
@@ -519,6 +529,22 @@ module.exports = async function shoot(dir, ctx, f) {
       JSON.stringify([a1.langs, raw.langs, a1.mem, raw.mem]));
     check('防指纹: 朗读的声音多一个假的, 看着跟真的一样', a1.vn === 0 || (a1.vn === raw.vn + 1 && a1.vlast[1] === false && a1.vlast[2] === true
       && !raw.vlast?.[0]?.startsWith?.(a1.vlast[0]) && /^[A-Z][a-z]+$/.test(a1.vlast[0])), JSON.stringify([a1.vn, raw.vn, a1.vlast, raw.vlast]));
+    {
+      f.go('https://fp-a.test/cookie');
+      await settle();
+      await f.pageOf(ctx).executeJavaScript('window.p3', true).catch(() => {});
+      await wait(300);
+      const ck = await S2.defaultSession.cookies.get({ url: 'https://fp-a.test/' });
+      const life = (n) => { const c = ck.find((x) => x.name === n); return c ? (c.expirationDate ? Math.round(c.expirationDate - Date.now() / 1000) : 'session') : null; };
+      const WEEK = 7 * 24 * 3600;
+      const near = (v, want) => typeof v === 'number' && Math.abs(v - want) < 120;
+      const lives = ['trk', 'trk3', 'trk2', 'trks', 'own', 'own2'].map((n) => `${n}=${life(n)}`).join(' ');
+      check('别的网站来的脚本写的 Cookie 最多留 7 天 (max-age、expires、cookieStore 都是), 没写多久的不动', near(life('trk'), WEEK) && near(life('trk3'), WEEK)
+        && near(life('trk2'), WEEK) && life('trks') === 'session', lives);
+      check('网站自己的脚本写的 Cookie 照旧 (一年)', near(life('own'), 365 * 86400) && near(life('own2'), 365 * 86400), lives);
+      check('换掉的 Cookie 写法看着跟原来一样', (await f.pageOf(ctx).executeJavaScript(`Object.getOwnPropertyDescriptor(Document.prototype, 'cookie').set.toString()`)) === 'function set cookie() { [native code] }');
+      for (const c of ck) await S2.defaultSession.cookies.remove('https://fp-a.test/', c.name);
+    }
     // Tor 窗口: 最严那档
     const tlog = path.join(os.tmpdir(), `zhixin-fake-tor-fp-${process.pid}.log`);
     fs.writeFileSync(tlog, '');
@@ -1884,8 +1910,7 @@ module.exports = async function shoot(dir, ctx, f) {
     await wait(900);
     const sitePanel = f.panels(ctx).site;
     const siteJs = (js) => sitePanel.view.webContents.executeJavaScript(js);
-    check('点了弹出网站设置, 一行拦截广告 (开着)', sitePanel?.shown && (await siteJs(`document.querySelectorAll('.opt').length`)) === 1
-      && (await siteJs(`document.querySelector('.opt .switch').checked`)) === true && (await siteJs(`head.textContent`)) === `127.0.0.1:${site.address().port}`);
+    check('点了弹出网站设置: 拦截广告 (开着)、关掉就忘了这个网站 (关着)', sitePanel?.shown && (await siteJs(`[...document.querySelectorAll('.opt')].map((o) => o.querySelector('span').textContent + o.querySelector('.switch').checked).join()`)) === `${T.blockAds}true,${T.forgetSite}false` && (await siteJs(`head.textContent`)) === `127.0.0.1:${site.address().port}`);
     await cap('p1-site.png');
     await siteJs(`document.querySelector('.opt .switch').click()`);
     await settle();
@@ -2020,12 +2045,85 @@ module.exports = async function shoot(dir, ctx, f) {
     await bar(`document.getElementById('site').click()`);
     await wait(900);
     const kinds = await siteJs(`[...document.querySelectorAll('.opt')].map((o) => o.querySelector('span').textContent + (o.querySelector('.switch').checked ? '开' : '关')).join(' ')`);
-    check('网站设置里列出记过的权限', kinds === [T.blockAds + '开', T.kind.camera + '关', T.kind.microphone + '关', T.kind.notifications + '开'].join(' '), kinds);
+    check('网站设置里列出记过的权限', kinds === [T.blockAds + '开', T.kind.camera + '关', T.kind.microphone + '关', T.kind.notifications + '开', T.forgetSite + '关'].join(' '), kinds);
     await cap('p3-site-perms.png');
     await siteJs(`document.querySelectorAll('.opt .switch')[1].click()`);
     await wait(300);
     check('在网站设置里把摄像头改成允许', f.perms().get(origin, 'camera') === 'allow');
     hidePanelOf('site');
+
+    // ---- 关掉就忘了这个网站: 这个网站的标签全关了, 它的 Cookie 和存的东西都删掉 ----
+    {
+      const S4 = require('electron').session.defaultSession;
+      const FG = `<title>f</title><script>if (location.pathname === '/read') document.title = 'k=' + (localStorage.getItem('k') || 'none');
+        else { document.cookie = 'k=1; max-age=99999; path=/'; localStorage.setItem('k', '1'); }</script>`;
+      S4.protocol.handle('https', (req) => (new URL(req.url).hostname.endsWith('forget.test')
+        ? new Response(FG, { headers: { 'content-type': 'text/html' } }) : S4.fetch(req, { bypassCustomProtocolHandlers: true })));
+      const cookiesOf = async () => (await S4.cookies.get({ url: 'https://forget.test/' })).length + (await S4.cookies.get({ url: 'https://www.forget.test/' })).length;
+      const fa = f.addTab(ctx, 'https://forget.test/');
+      await settle();
+      check('网站设置里有「关掉就忘了这个网站」(关着)', f.siteInfo(ctx).forget === false);
+      f.siteChange(ctx, 'forget', true);
+      check('打开: 记下了 (按整个网站)', f.siteInfo(ctx).forget === true && f.forget().list().includes('forget.test'));
+      const fb2 = f.addTab(ctx, 'https://www.forget.test/');
+      await settle();
+      check('这个网站存了 Cookie', (await cookiesOf()) === 2, String(await cookiesOf()));
+      f.closeTab(ctx, fa.id);
+      f.closed.pop();
+      await f.forgetSweep();
+      check('还有这个网站的标签开着: 不删', (await cookiesOf()) === 2);
+      f.closeTab(ctx, fb2.id);
+      f.closed.pop();
+      await f.forgetSweep();
+      check('这个网站的标签全关了: Cookie 都删了 (子网站的也是)', (await cookiesOf()) === 0, String(await cookiesOf()));
+      const fr = f.addTab(ctx, 'https://forget.test/read');
+      await settle();
+      check('存的东西 (localStorage) 也删了', fr.view.webContents.getTitle() === 'k=none', fr.view.webContents.getTitle());
+      f.siteChange(ctx, 'forget', false);
+      check('关掉: 不记了', f.siteInfo(ctx).forget === false && !f.forget().list().includes('forget.test'));
+      f.closeTab(ctx, fr.id);
+      f.closed.pop();
+      for (const u of ['https://forget.test/', 'https://www.forget.test/']) for (const c of await S4.cookies.get({ url: u })) await S4.cookies.remove(u, c.name);
+      S4.protocol.unhandle('https');
+      await settle();
+    }
+
+    // ---- 内存紧时让后台标签睡着: 很久没看的关掉网页那边的程序, 点回来重新打开; 填了字的不睡 ----
+    {
+      const S5 = require('electron').session.defaultSession;
+      S5.protocol.handle('https', (req) => (new URL(req.url).hostname.endsWith('sleep.test')
+        ? new Response(`<title>${new URL(req.url).hostname}</title><input id="i"><script>window.n = 1</script>`, { headers: { 'content-type': 'text/html' } })
+        : S5.fetch(req, { bypassCustomProtocolHandlers: true })));
+      const cur = f.activeTab(ctx);
+      const sa = f.addTab(ctx, 'https://a.sleep.test/', { background: true });
+      const sb = f.addTab(ctx, 'https://b.sleep.test/', { background: true });
+      await settle();
+      await wait(500);
+      await sb.view.webContents.executeJavaScript(`document.getElementById('i').value = '写了一半'`);
+      for (const t of f.windows.values()) for (const x of t.tabs) x.seenAt = Date.now();
+      check('内存不紧: 一个都不睡', (await f.sleepCheck('normal')) === 0);
+      check('刚看过的不睡', (await f.sleepCheck('warn')) === 0);
+      sa.seenAt = sb.seenAt = 0;
+      cur.seenAt = 0;
+      const n = await f.sleepCheck('critical');
+      await wait(600);
+      check('内存紧: 很久没看的后台标签睡着了, 正在看的、填了字的不睡', n === 1 && sa.asleep && !sb.asleep && !cur.asleep && sa.view.webContents.isCrashed() && !sb.view.webContents.isCrashed(),
+        JSON.stringify([n, sa.asleep, sb.asleep, cur.asleep]));
+      check('睡着的不换成崩溃提示页, 标签名字还在', sa.view.webContents.getURL() === 'https://a.sleep.test/' && f.tabTitle(sa) === 'a.sleep.test', sa.view.webContents.getURL() + ' ' + f.tabTitle(sa));
+      check('标签栏上睡着的淡一点', await bar(`document.querySelectorAll('.tab.asleep').length === 1`));
+      f.selectTab(ctx, sa.id);
+      await settle();
+      await wait(300);
+      check('点回来: 醒了、重新打开了', !sa.asleep && !sa.view.webContents.isCrashed() && (await sa.view.webContents.executeJavaScript('window.n')) === 1
+        && sa.view.webContents.getURL() === 'https://a.sleep.test/' && (await bar(`document.querySelectorAll('.tab.asleep').length === 0`)));
+      f.selectTab(ctx, cur.id);
+      for (const t of [sa, sb]) {
+        f.closeTab(ctx, t.id);
+        f.closed.pop();
+      }
+      S5.protocol.unhandle('https');
+      await settle();
+    }
 
     // ---- 网页开的小窗口 (登录那种): 只许网页、空白页; 小窗口里再开的照样管 ----
     {
@@ -2311,7 +2409,7 @@ module.exports = async function shoot(dir, ctx, f) {
       fs.writeFileSync(tlog, '');
       const sitePort = site.address().port;
       let torMode = 'fail';
-      f.setTorTest((port) => [process.execPath, [path.join(__dirname, '..', 'test', 'fake-tor.js'), String(port), String(sitePort), tlog, torMode],
+      f.setTorTest((port, c) => [process.execPath, [path.join(__dirname, '..', 'test', 'fake-tor.js'), String(port), String(sitePort), tlog, torMode, String(c?.controlPort || 0), c?.cookieFile || ''],
         { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }]);
       const seen = () => fs.readFileSync(tlog, 'utf8').trim().split('\n').filter(Boolean);
       const torCtx = () => [...f.windows.values()].find((c) => c.tor);
@@ -2409,6 +2507,106 @@ module.exports = async function shoot(dir, ctx, f) {
       await settle(tc);
       check('平常窗口右键「在 Tor 窗口中打开链接」: 开在 Tor 窗口里', tc.tabs.length === nT + 1 && urlOf(tc.tabs[tc.tabs.length - 1]) === `${base}/y`
         && f.windows.size === [...f.windows.values()].length);
+      {
+        // 网站有 .onion 版 (Onion-Location 响应头, 或 <meta http-equiv>): 地址栏里出「.onion 版」; 平常窗口点了开在 Tor 窗口, Tor 窗口里点了就在这个标签换过去
+        const ONION = 'http://zxtest.onion/iconpage';
+        const page = (meta) => `<title>onion</title>${meta ? `<meta http-equiv="Onion-Location" content="${meta}">` : ''}<p>x`;
+        const handler = (ses) => ses.protocol.handle('https', (req) => {
+          const h = new URL(req.url).hostname;
+          if (h === 'onion-h.test') return new Response(page(), { headers: { 'content-type': 'text/html', 'onion-location': ONION } });
+          if (h === 'onion-m.test') return new Response(page(ONION), { headers: { 'content-type': 'text/html' } });
+          if (h === 'onion-bad.test') return new Response(page('https://example.com/'), { headers: { 'content-type': 'text/html', 'onion-location': 'https://example.com/' } });
+          return ses.fetch(req, { bypassCustomProtocolHandlers: true });
+        });
+        const S3 = require('electron').session;
+        handler(S3.defaultSession);
+        handler(f.torSes());
+        const btn = (c) => c.win.webContents.executeJavaScript(`(() => { const b = document.getElementById('onion'); return b.hidden ? null : b.title; })()`);
+        const showUp = async (c) => {
+          for (let i = 0; i < 20 && !(await btn(c)); i++) await wait(100);
+          return btn(c);
+        };
+        f.selectTab(ctx, cur.id);
+        // 测试的假网页 (protocol.handle) 不经过看响应头的那一步, 这里照真的那样先交一份响应头
+        f.onionHeaders({ resourceType: 'mainFrame', webContentsId: f.pageOf(ctx).id, url: 'https://onion-h.test/', responseHeaders: { 'Onion-Location': [ONION] } });
+        f.go('https://onion-h.test/');
+        await settle();
+        check('网站的响应头说有 .onion 版: 地址栏出「在 Tor 窗口中打开 .onion 版」', (await showUp(ctx)) === T.onionTor, String(await btn(ctx)));
+        await cap('onion-button.png');
+        f.go('https://onion-m.test/');
+        await settle();
+        check('网页里 <meta http-equiv="onion-location"> 也认', (await showUp(ctx)) === T.onionTor);
+        const nO = tc.tabs.length;
+        await ctx.win.webContents.executeJavaScript(`document.getElementById('onion').click(); 0`);
+        for (let i = 0; i < 30 && tc.tabs.length === nO; i++) await wait(100);
+        await settle(tc);
+        check('平常窗口点「.onion 版」: 在 Tor 窗口里开 .onion 地址', tc.tabs.length === nO + 1 && urlOf(tc.tabs[tc.tabs.length - 1]) === ONION, urlOf(tc.tabs[tc.tabs.length - 1]));
+        f.go('https://onion-bad.test/');
+        await settle();
+        await wait(400);
+        check('说的不是 .onion 地址: 不出按钮', (await btn(ctx)) === null);
+        f.go(`${base}/x`);
+        await settle();
+        check('换到别的网页: 按钮没了', (await btn(ctx)) === null);
+        const t3 = f.addTab(tc, 'https://onion-m.test/');
+        await settle(tc);
+        check('Tor 窗口里也出, 叫「打开 .onion 版」', (await showUp(tc)) === T.onionHere);
+        await tc.win.webContents.executeJavaScript(`document.getElementById('onion').click(); 0`);
+        for (let i = 0; i < 30 && urlOf(t3) !== ONION; i++) await wait(100);
+        await settle(tc);
+        check('Tor 窗口里点了: 就在这个标签换成 .onion 地址', urlOf(t3) === ONION && t3.view.webContents.navigationHistory.canGoBack(), urlOf(t3));
+        S3.defaultSession.protocol.unhandle('https');
+      }
+      {
+        // 换一条新线路: ☰ 菜单里 (只有 Tor 窗口有); 交了钥匙跟 tor 的控制端口说 SIGNAL NEWNYM
+        const nc = f.mainMenuItems(tc, null).find((i) => i.label === T.newCircuit);
+        check('Tor 窗口的 ☰ 菜单有「换一条新线路」, 平常窗口没有', !!nc && nc.enabled !== false && !f.mainMenuItems(ctx, null).some((i) => i.label === T.newCircuit));
+        const before = seen().filter((l) => l === 'NEWNYM').length;
+        const ok = await f.newTorCircuit(tc);
+        check('换一条新线路: 交了钥匙跟 tor 说换 (SIGNAL NEWNYM)', ok === true && seen().filter((l) => l === 'NEWNYM').length === before + 1, JSON.stringify(seen().slice(-3)));
+      }
+      {
+        // Tor 网桥 (设置页): 内置的照 tor 自带的 pt_config.json 写进 torrc, tor 重新连; 「自己填」下面出一个框; 选回「不用」
+        const ud = app.getPath('userData');
+        const torVer = require('./tor.js').VERSION;
+        const ptDir = path.join(ud, 'tor', torVer, 'tor', 'pluggable_transports');
+        fs.mkdirSync(ptDir, { recursive: true });
+        fs.writeFileSync(path.join(ptDir, 'pt_config.json'), JSON.stringify({
+          pluggableTransports: { lyrebird: 'ClientTransportPlugin obfs4 exec ${pt_path}lyrebird' },
+          bridges: { obfs4: ['obfs4 192.0.2.1:443 AAAA cert=x iat-mode=0'], snowflake: ['snowflake 192.0.2.3:80 BBBB'], meek: ['meek_lite 192.0.2.20:80 url=https://a.example/'] },
+        }));
+        const torrc = () => fs.readFileSync(path.join(ud, 'tor', 'torrc'), 'utf8');
+        const until2 = async (fn) => { for (let i = 0; i < 60 && !fn(); i++) await wait(100); };
+        f.commands.settings(ctx);
+        await settle();
+        const sjs = (c) => f.pageOf(ctx).executeJavaScript(c, true);
+        const pick = (v) => sjs(`{ const s = document.getElementById('bridges'); s.value = '${v}'; s.dispatchEvent(new Event('change')); } 0`);
+        check('设置页: Tor 网桥默认「不用」, 能选 obfs4、Snowflake、meek、自己填', await sjs(`document.getElementById('bridges').value + '|' + document.getElementById('row-custom').hidden
+          + '|' + [...document.getElementById('bridges').options].map((o) => o.text).join()`) === `off|true|${T.bridgesOff},obfs4,Snowflake,meek,${T.bridgesCustom}`);
+        await pick('obfs4');
+        await until2(() => f.tor().state().status === 'ready' && torrc().includes('UseBridges'));
+        check('选了内置 obfs4: 写进 torrc (lyrebird 照自带的设置), tor 重新连上',
+          torrc() === 'UseBridges 1\nClientTransportPlugin obfs4 exec pluggable_transports/lyrebird\nBridge obfs4 192.0.2.1:443 AAAA cert=x iat-mode=0\n' && f.tor().state().status === 'ready', torrc());
+        const nB = seen().length;
+        t2.view.webContents.reload();
+        await settle(tc);
+        check('换了网桥, Tor 窗口的网页还是走 tor (新的端口)', seen().slice(nB).includes(`127.0.0.1:${sitePort}`) && (await f.torSes().resolveProxy('https://example.com/')).startsWith('SOCKS5 127.0.0.1:'));
+        await pick('custom');
+        await wait(300);
+        check('选「自己填」: 下面出一个框', await sjs(`!document.getElementById('row-custom').hidden`));
+        await sjs(`{ const t = document.getElementById('custom'); t.value = 'obfs4 198.51.100.7:443 CCCC cert=y iat-mode=0'; } 0`);
+        await cap('settings-bridges.png');
+        await sjs(`document.getElementById('custom').dispatchEvent(new Event('change')); 0`);
+        await until2(() => f.tor().state().status === 'ready' && torrc().includes('198.51.100.7'));
+        check('自己填的网桥: 一行一个写进 torrc', torrc().endsWith('\nBridge obfs4 198.51.100.7:443 CCCC cert=y iat-mode=0\n') && f.tor().state().status === 'ready', torrc());
+        await pick('off');
+        await until2(() => f.tor().state().status === 'ready' && torrc() === '');
+        check('选回「不用」: torrc 是空的', torrc() === '' && f.tor().state().status === 'ready');
+        const st = ctx.tabs.find((t) => urlOf(t) === 'settings.html');
+        if (st) f.closeTab(ctx, st.id);
+        f.closed.pop();
+        fs.rmSync(path.join(ud, 'tor', torVer), { recursive: true, force: true });
+      }
       // 全关了: tor 停掉, 那个 session 不要了
       tc.win.close();
       await wait(800);
@@ -2482,7 +2680,8 @@ module.exports = async function shoot(dir, ctx, f) {
       const ytTab = tab();
       f.commands.settings(ctx);
       await settle();
-      check('设置页: 七行', await js(`[...document.querySelectorAll('.set')].filter((r) => !r.hidden).length`) === (process.platform === 'darwin' ? 7 : 6));
+      check('设置页: 八行', await js(`[...document.querySelectorAll('.set')].filter((r) => !r.hidden).length`) === (process.platform === 'darwin' ? 8 : 7));
+      check('设置页: 显示书签栏的开关是正常的开关样子 (没被别的页面的样式压扁)', await js(`(() => { const r = document.getElementById('bar').getBoundingClientRect(); return r.width === 38 && r.height === 22; })()`));
       check('设置页: 搜索引擎默认 DuckDuckGo, 能选 Brave Search、Google、Bing、Yahoo、Yandex、Perplexity', f.searchEngine() === 'ddg'
         && await js(`JSON.stringify([...document.getElementById('engine').options].map((o) => o.text)) + document.getElementById('engine').value`) === '["DuckDuckGo","Brave Search","Google","Bing","Yahoo","Yandex","Perplexity"]ddg');
       const homeTab = f.addTab(ctx, undefined, { background: true }); // 开着的新标签页: 换了搜索引擎跟着变
