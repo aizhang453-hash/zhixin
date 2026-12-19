@@ -52,6 +52,12 @@ module.exports = async function shoot(dir, ctx, f) {
     await wait(400);
   };
   // 等小框画好了再点 (电脑忙时刚换的内容还没画出来, 点下去会被丢掉)
+  // 在网页左上角点一下 (像真的人点了一下; 网页没点过就开的弹出窗口会被拦下)
+  const poke = async (wc) => {
+    wc.sendInputEvent({ type: 'mouseDown', x: 2, y: 2, button: 'left', clickCount: 1 });
+    wc.sendInputEvent({ type: 'mouseUp', x: 2, y: 2, button: 'left', clickCount: 1 });
+    await wait(150);
+  };
   const painted = (wc) => wc.executeJavaScript(
     'new Promise((r) => { requestAnimationFrame(() => requestAnimationFrame(() => r(0))); setTimeout(() => r(0), 1000); })', true);
   // 在工具栏上按住鼠标拖 (从 a 拖到 b, 分几步走); 中途 mid() 截图用
@@ -196,6 +202,8 @@ module.exports = async function shoot(dir, ctx, f) {
       if (pv) f.pageOf(ctx).loadURL(require('node:url').pathToFileURL(path.join(__dirname, 'ui', 'player.html')).href + '?v=' + pv[1]);
       else f.go(process.env.BROWSER_SHOT_URL);
       await settle();
+      await wait(1500);
+      console.log('打开后的网址:', f.pageOf(ctx).getURL());
       const look = `(() => { const v = document.querySelector('video'); if (!v) return 'no video';
         const q = v.getVideoPlaybackQuality();
         return JSON.stringify({ t: +v.currentTime.toFixed(1), dur: +(v.duration || 0).toFixed(0), rs: v.readyState, paused: v.paused, w: v.videoWidth, err: v.error && (v.error.code + ' ' + v.error.message),
@@ -467,7 +475,11 @@ module.exports = async function shoot(dir, ctx, f) {
       const ts = Function.prototype.toString;
       const prints = ts.call(HTMLCanvasElement.prototype.toDataURL) + '|' + ts.call(ts) + '|' + ts.call(Object.getOwnPropertyDescriptor(Navigator.prototype, 'hardwareConcurrency').get);
       fr.remove(); sd.remove();
+      await new Promise((r) => { if (speechSynthesis.getVoices().length) return r(); speechSynthesis.onvoiceschanged = r; setTimeout(r, 1500); });
+      const vs = speechSynthesis.getVoices();
+      const vl = vs[vs.length - 1];
       return { url, changed, maxDiff, sum, sum2, cores: navigator.hardwareConcurrency, sw: screen.width, iw: innerWidth, renderer,
+        langs: [...navigator.languages], mem: navigator.deviceMemory, vn: vs.length, vlast: vl ? [vl.name, vl.default, vl instanceof SpeechSynthesisVoice, vl.lang] : null,
         native: Function.prototype.toString.call(f).includes('[native code]') && f.name === 'toDataURL' && f.length === 0,
         page, blobW, dataW, sharedW, swW, viaFrame, viaFrame2, viaSrcdoc, prints,
         mmIw: matchMedia('(device-width: ' + innerWidth + 'px)').matches, mmReal: matchMedia('(device-width: __REALSW__px)').matches };
@@ -502,6 +514,11 @@ module.exports = async function shoot(dir, ctx, f) {
     f.adblock.setPaused('https://fp-a.test/', false);
     check('防指纹: 网站设置里关了拦截的网站不掺', raw.changed === 0 && raw.url !== a1.url && raw.cores === cores
       && raw.blobW.changed === 0 && raw.swW.changed === 0, JSON.stringify(raw));
+    check('防指纹: 语言只给第一个 (电脑上还设了哪些不给), 内存报 4 到真的之间', a1.langs.length === 1 && a1.langs[0] === raw.langs[0]
+      && [4, 8, 16, 32].includes(a1.mem) && a1.mem <= Math.max(4, raw.mem),
+      JSON.stringify([a1.langs, raw.langs, a1.mem, raw.mem]));
+    check('防指纹: 朗读的声音多一个假的, 看着跟真的一样', a1.vn === 0 || (a1.vn === raw.vn + 1 && a1.vlast[1] === false && a1.vlast[2] === true
+      && !raw.vlast?.[0]?.startsWith?.(a1.vlast[0]) && /^[A-Z][a-z]+$/.test(a1.vlast[0])), JSON.stringify([a1.vn, raw.vn, a1.vlast, raw.vlast]));
     // Tor 窗口: 最严那档
     const tlog = path.join(os.tmpdir(), `zhixin-fake-tor-fp-${process.pid}.log`);
     fs.writeFileSync(tlog, '');
@@ -726,6 +743,7 @@ module.exports = async function shoot(dir, ctx, f) {
     // 网页里点 target=_blank 的链接: 在它右边开新标签
     f.selectTab(ctx, a);
     await wait(300);
+    await poke(f.pageOf(ctx));
     await f.pageOf(ctx).executeJavaScript(
       `const x = document.createElement('a'); x.href = 'https://example.org/'; x.target = '_blank'; document.body.append(x); x.click();`);
     await settle();
@@ -1273,6 +1291,42 @@ module.exports = async function shoot(dir, ctx, f) {
       await wait(600);
       check('点了网页以后又能下一个', has(5));
       check('网站设置里有「自动下载」(关着)', f.siteInfo(ctx).perms.some((x) => x.kind === 'downloads' && !x.on));
+      // ---- 网页没点过就开弹出窗口: 先拦下, 问「打开弹出窗口」; 允许了把拦下的打开、记住 ----
+      {
+        const twc = t.view.webContents;
+        const popOrigin = `http://127.0.0.1:${port}`;
+        const openPop = (n) => twc.executeJavaScript(`window.open('/pop${n}'); 0`);
+        const popTab = (n) => ctx.tabs.find((x) => urlOf(x) === `${popOrigin}/pop${n}`);
+        const n0 = ctx.tabs.length;
+        f.forgetGesture(twc);
+        await openPop(1);
+        await wait(600);
+        check('网页没点过就开新窗口: 不开, 问「打开弹出窗口」', ctx.tabs.length === n0 && !!pp()?.shown
+          && (await pp().view.webContents.executeJavaScript('document.body.innerText')).includes(T.ask.popups));
+        await openPop(2);
+        await wait(400);
+        check('又开一个: 还是那一个询问', t.permQ?.length === 1 && ctx.tabs.length === n0);
+        await pp().view.webContents.executeJavaScript(`document.getElementById('allow').click()`);
+        for (let i = 0; i < 40 && !(popTab(1) && popTab(2)); i++) await wait(100);
+        check('允许: 拦下的两个都打开了, 记住了', !!popTab(1) && !!popTab(2) && f.perms().get(popOrigin, 'popups') === 'allow', `${ctx.tabs.length - n0}`);
+        f.selectTab(ctx, t.id);
+        await openPop(3);
+        for (let i = 0; i < 20 && !popTab(3); i++) await wait(100);
+        check('允许过的网站: 没点也照开', !!popTab(3) && !pp().shown);
+        f.selectTab(ctx, t.id);
+        f.perms().set(popOrigin, 'popups', 'block');
+        f.forgetGesture(twc);
+        await openPop(4);
+        await wait(600);
+        check('不允许过的网站: 不开也不问', !popTab(4) && !pp().shown);
+        await poke(twc);
+        await openPop(5);
+        for (let i = 0; i < 20 && !popTab(5); i++) await wait(100);
+        check('点了网页以后开的照开 (就算不允许过)', !!popTab(5));
+        check('网站设置里有「弹出窗口」', f.siteInfo(ctx).perms.some((x) => x.kind === 'popups'));
+        for (const n of [1, 2, 3, 5]) if (popTab(n)) f.closeTab(ctx, popTab(n).id);
+        f.selectTab(ctx, t.id);
+      }
       // 另一个网站: 网页自己跳了一下也不重新算; 点允许: 下好的换成真的名字, 列在下载列表里
       const t2 = f.addTab(ctx, `http://localhost:${port}/page`);
       await settle();
@@ -1979,6 +2033,7 @@ module.exports = async function shoot(dir, ctx, f) {
       const wins = () => BrowserWindow.getAllWindows().length;
       const n0 = wins();
       const was = activeTabOf();
+      await poke(activeTabOf().view.webContents);
       await pjs(`window.open('${base}/second', 'zxpop', 'popup,width=420,height=320'); 0`);
       for (let i = 0; i < 30 && wins() === n0; i++) await wait(100);
       const pop = [...(ctx.popups || [])][0];
@@ -1986,6 +2041,7 @@ module.exports = async function shoot(dir, ctx, f) {
       if (pop) {
         for (let i = 0; i < 30 && (pop.webContents.isLoading() || pop.webContents.getURL() !== `${base}/second`); i++) await wait(100);
         const tn = ctx.tabs.length;
+        await poke(pop.webContents);
         await pop.webContents.executeJavaScript(`window.open('${base}/third'); window.open('file:///etc/hosts', 'f', 'popup'); 0`, true);
         await wait(700);
         await settle();
@@ -2073,6 +2129,7 @@ module.exports = async function shoot(dir, ctx, f) {
     await privCtx.panels.perm.view.webContents.executeJavaScript(`document.getElementById('allow').click()`);
     await wait(400);
     check('无痕窗口里允许的不记进平常的', f.perms().get(origin, 'notifications') === 'allow' && (await pjs('window.note', privTab)) === 'granted');
+    await poke(privTab.view.webContents);
     await pjs(`window.open('${base}/second', 'zxpop', 'popup,width=420,height=320'); 0`, privTab);
     for (let i = 0; i < 30 && !privCtx.popups?.size; i++) await wait(100);
     const privPop = [...(privCtx.popups || [])][0];
@@ -2329,6 +2386,7 @@ module.exports = async function shoot(dir, ctx, f) {
         const { BrowserWindow } = require('electron');
         const nw = BrowserWindow.getAllWindows().length;
         const nt = tc.tabs.length;
+        await poke(t2.view.webContents);
         await t2.view.webContents.executeJavaScript(`window.open('${base}/z', 'zx', 'popup,width=400,height=300'); 0`, true);
         for (let i = 0; i < 30 && tc.tabs.length === nt; i++) await wait(100);
         await settle(tc);
@@ -2929,6 +2987,28 @@ out.onclick = () => postMessage({ removeUserData: true }, location.origin);
       await clickIn(activeTabOf(), '[name=mail]');
       await wait(600);
       check('同一个网站的注册表单: 账号和 Duck 都列', lp()?.shown && (await rowsText()).length === 3);
+      await pjs('document.activeElement.blur(); 0');
+      await wait(600);
+      // 注册表单的密码框: 建议一个高强度密码, 点了两个密码框都填上; 登录表单的密码框不给
+      await clickIn(activeTabOf(), '[autocomplete=new-password]');
+      await wait(600);
+      const genRows = lp()?.shown ? await rowsText() : [];
+      check('注册表单的密码框: 列出建议的密码 (不列账号)', genRows.length === 1 && genRows[0].startsWith(T.pwSuggest), genRows.join(' | '));
+      await pickRow(0);
+      await wait(500);
+      const pws = await pjs('[...document.querySelectorAll("input[type=password]")].map((x) => x.value)');
+      check('点建议的密码: 两个密码框都填上, 三段六个字母数字', pws.length === 2 && pws[0] === pws[1] && /^[A-Za-z0-9]{6}-[A-Za-z0-9]{6}-[A-Za-z0-9]{6}$/.test(pws[0])
+        && genRows[0].includes(pws[0]) && !lp().shown, JSON.stringify(pws));
+      const short = f.makePassword(12);
+      check('网页限了长度: 照限的长度, 大写小写数字都有', short.length === 12 && /[a-z]/.test(short) && /[A-Z]/.test(short) && /[0-9]/.test(short) && !short.includes('-'), short);
+      await pjs('document.activeElement.blur(); 0');
+      await wait(600);
+      f.go(fb + '/login');
+      await settle();
+      await clickIn(activeTabOf(), '[name=p]');
+      await wait(600);
+      const loginRows = lp()?.shown ? await rowsText() : [];
+      check('登录表单的密码框: 只列账号, 不建议密码', loginRows.length === 1 && !loginRows[0].startsWith(T.pwSuggest), loginRows.join(' | '));
       await pjs('document.activeElement.blur(); 0');
       await wait(600);
 

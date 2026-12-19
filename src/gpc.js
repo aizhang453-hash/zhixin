@@ -24,10 +24,21 @@ function dropOnion(headers, url) {
   return headers;
 }
 
+// 去别的网站时, Referer 只写从哪个网站来 (https://a.com/), 不写是哪一页 (像 Brave)。
+// 内核平常就这样, 只有网页自己说「整个网址都给」(referrerpolicy=unsafe-url) 时才给全的, 这里一律管住
+function capReferer(headers, url) {
+  for (const k of Object.keys(headers)) {
+    if (!/^referer$/i.test(k)) continue;
+    const from = originOfUrl(headers[k]);
+    if (from && from !== originOfUrl(url) && headers[k] !== from + '/') headers[k] = from + '/';
+  }
+  return headers;
+}
+
 function attach(session) {
   session.webRequest.onBeforeSendHeaders({ urls: ['<all_urls>'] }, (d, cb) => {
     if (!/^(https?|wss?):/i.test(d.url)) return cb({});
-    const h = dropOnion({ ...d.requestHeaders, 'Sec-GPC': '1' }, d.url);
+    const h = capReferer(dropOnion({ ...d.requestHeaders, 'Sec-GPC': '1' }, d.url), d.url);
     // 乌龟播放器里嵌的 YouTube 视频: YouTube 要求说明是哪个程序嵌的 (Referer), 不然不放 (报错 153)
     if (d.resourceType === 'subFrame' && /^https:\/\/www\.youtube-nocookie\.com\/embed\//.test(d.url) && isPlayer?.(d)) h.Referer = PLAYER_REFERER;
     cb({ requestHeaders: h });
@@ -35,4 +46,4 @@ function attach(session) {
   session.registerPreloadScript({ type: 'frame', filePath: path.join(__dirname, 'gpc-preload.js') });
 }
 
-module.exports = { attach, dropOnion, setPlayerCheck: (fn) => { isPlayer = fn; } };
+module.exports = { attach, dropOnion, capReferer, setPlayerCheck: (fn) => { isPlayer = fn; } };

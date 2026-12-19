@@ -87,7 +87,10 @@ if (top && /^https?:$/.test(location.protocol)) {
     if (!login && !email) return;
     focused = el;
     const r = focused.getBoundingClientRect();
-    ipcRenderer.send('pw', 'focus', { left: r.left, bottom: r.bottom, width: r.width, login, email, signup: email && signupForm(el) });
+    // 注册表单里的密码框 (不是「现在的密码」): 主程序给一个建议的高强度密码
+    const newpw = el.type === 'password' && el.autocomplete !== 'current-password' && signupForm(el);
+    const maxlen = newpw && el.maxLength > 0 ? el.maxLength : 0;
+    ipcRenderer.send('pw', 'focus', { left: r.left, bottom: r.bottom, width: r.width, login, email, signup: email && signupForm(el), newpw, maxlen });
   }, true);
   document.addEventListener('focusout', (e) => {
     if (e.target !== focused) return;
@@ -109,6 +112,13 @@ if (top && /^https?:$/.test(location.protocol)) {
     if (user && d.username) setValue(user, d.username);
     setValue(pw, d.password);
     sent = `${d.username}\n${d.password}`; // 填进去的再提交, 不用问存不存
+  });
+  // 建议的密码: 填进这个框, 表单里别的新密码框 (再输一次那个) 也填上; 提交时照常问存不存
+  ipcRenderer.on('pw-gen-fill', (_e, password) => {
+    if (typeof password !== 'string' || !focused || !focused.isConnected || focused.type !== 'password') return;
+    for (const f of pwFields(focused.form || document)) {
+      if (f === focused || (f.autocomplete !== 'current-password' && !f.value)) setValue(f, password);
+    }
   });
   ipcRenderer.on('duck-fill', (_e, address) => {
     if (focused && focused.isConnected && emailField(focused) && typeof address === 'string') setValue(focused, address);

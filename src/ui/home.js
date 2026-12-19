@@ -131,7 +131,7 @@ const favsEl = $('favs');
 let favs = [];
 let max = 24;
 const PLUS = '<svg class="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>';
-const COLORS = ['#1a73e8', '#188038', '#c5221f', '#e37400', '#9334e6', '#007b83', '#b06000', '#3b5998'];
+const COLORS = ['#3d8c5c', '#4a7fa8', '#b5523b', '#c08a2e', '#7d5ba6', '#2f8a86', '#9a6b3f', '#5a6b8c'];
 const hostOf = (url) => {
   try {
     return new URL(url).hostname.replace(/^www\./, '');

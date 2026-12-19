@@ -17,7 +17,8 @@ const { parseSuggest } = require('./suggest.js');
 const adblock = require('./adblock.js');
 const consent = require('./consent.js');
 const gpc = require('./gpc.js');
-const { cleanUrl } = require('./cleanurl.js');
+const { cleanUrl, tidyNav } = require('./cleanurl.js');
+const { createUpgrader } = require('./https-upgrade.js');
 const { kindsOf, originOf, createPerms } = require('./perms.js');
 const { createPasswords } = require('./passwords.js');
 const chrome = require('./chrome.js');
@@ -304,7 +305,7 @@ function go(ctx, text) {
 
 // 在这个标签里打开。温故跟平常的网页存储不一样, 换着开时在原地换一个新标签 (原来的能用「找回关掉的标签」找回来)
 function loadIn(ctx, tab, url) {
-  url = cleanUrl(url);
+  url = tidyNav(url);
   if (!!tab.wengu === wengu.isWengu(url)) {
     tab.view.webContents.loadURL(url).catch(() => {});
     tab.view.webContents.focus();
@@ -342,7 +343,35 @@ function openWengu(ctx, from = null) {
 
 // 网页要开新窗口: 登录那种小窗口照开 (只许网页、网页自己生成的 blob:、空白页; 本机文件、知新自己的页面不行), 别的开成新标签 (放在开它的标签右边)。
 // Tor 窗口里小窗口也开成标签: 标签一开就管住了视频通话那套 (WebRTC), 小窗口来不及, 会露出真的 IP
-function openFrom(ctx, tab, url, disposition) {
+// 网页自己开新窗口、新标签: 点了或按了键以后 6 秒内才照开 (跟 DuckDuckGo 一样), 不然先拦下, 地址栏下面问「打开弹出窗口」;
+// 允许过的网站照开, 不允许过的不开也不问。opener: 要开的那个网页 (标签或小窗口)
+const POPUP_GRACE = 6000;
+function popupBlocked(ctx, tab, opener, url) {
+  if (!opener || opener.isDestroyed() || !isWeb(opener.getURL())) return false;
+  if (Date.now() - (lastGesture.get(opener) || 0) < POPUP_GRACE) return false;
+  const origin = originOf(opener.getURL());
+  const p = permsOf.get(opener.session);
+  const v = origin && p ? p.get(origin, 'popups') : 'block';
+  if (v === 'allow') return false;
+  if (v === 'block' || !/^https?:/i.test(url)) return true;
+  // 问在标签上 (小窗口开的就问在打开它的那个标签上); 已经在问这个网站了就一起等
+  const same = tab.permQ?.find((r) => r.popups && r.origin === origin);
+  if (same) {
+    if (same.popups.length < 10) same.popups.push(url);
+    return true;
+  }
+  const req = { origin, kinds: ['popups'], p, popups: [url] };
+  req.cb = (ok) => {
+    if (!ok || ctx.win.isDestroyed() || !ctx.tabs.includes(tab)) return;
+    let after = tab;
+    for (const u of req.popups) after = addTab(ctx, u, { after }) || after;
+  };
+  ask({ ctx, tab }, req);
+  return true;
+}
+
+function openFrom(ctx, tab, url, disposition, opener = null) {
+  if (popupBlocked(ctx, tab, opener, url)) return { action: 'deny' };
   if (disposition === 'new-window' && !ctx.tor && (/^(https?|blob):/i.test(url) || url === 'about:blank')) {
     return { action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true, ...(SHOT ? { show: false } : {}) } }; // 测试时不弹到用户屏幕上
   }
@@ -364,7 +393,7 @@ function watchPopup(ctx, tab, w) {
   ctx.popups ??= new Set();
   ctx.popups.add(w);
   w.on('closed', () => ctx.popups.delete(w));
-  w.webContents.setWindowOpenHandler(({ url, disposition }) => openFrom(ctx, tab, url, disposition));
+  w.webContents.setWindowOpenHandler(({ url, disposition }) => openFrom(ctx, tab, url, disposition, w.webContents));
   watchGesture(w.webContents);
   w.webContents.on('will-navigate', (e) => cleanNav(w.webContents, e));
   w.webContents.on('will-redirect', (e) => cleanNav(w.webContents, e, true));
@@ -403,7 +432,7 @@ function addTab(ctx, url = HOME_URL, { background = false, after = null, at = nu
   ctx.win.contentView.addChildView(view);
   raisePanels(ctx); // 找字的框、下载列表还浮在最上面
   wireTab(ctx, tab);
-  if (!restore) url = cleanUrl(url);
+  if (!restore) url = tidyNav(url);
   if (ctx.tor) {
     view.webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp'); // 不然视频通话那套会绕过 Tor 露出 IP
     if (!restore && tor.state().status !== 'ready' && !isPage(url, 'tor.html')) url = torPage(url);
@@ -742,7 +771,9 @@ function wireTab(ctx, tab) {
 
   // 打不开的网页换成自己的提示页 (Electron 自己只给一片白)
   wc.on('did-fail-load', (_e, code, _desc, url, mainFrame) => {
-    if (!mainFrame || code === -3 || isPage(url, 'error.html') || danger.check(url)) return; // 危险网站换成了警告页
+    if (!mainFrame || code === -3) return;
+    if (httpFallback(wc, url)) return; // 换成 https 打不开: 退回 http
+    if (isPage(url, 'error.html') || danger.check(url)) return; // 危险网站换成了警告页
     wc.loadFile(path.join(UI, 'error.html'), { query: { code: String(code), url } }).catch(() => {});
   });
 
@@ -767,7 +798,7 @@ function wireTab(ctx, tab) {
       if (isWeb(url) || (tab.wengu && wengu.isWengu(url))) addTab(ctx, url, { background: disposition === 'background-tab', after: tab });
       return { action: 'deny' };
     }
-    return openFrom(ctx, tab, url, disposition);
+    return openFrom(ctx, tab, url, disposition, wc);
   });
   wc.on('did-create-window', (w) => watchPopup(ctx, tab, w));
 
@@ -1256,6 +1287,7 @@ ipcMain.on('panel', (e, action, arg) => {
     }
   } else if (name === 'pwlist') {
     if (action === 'pick') pickPw(ctx, arg);
+    else if (action === 'gen') pickGen(ctx);
     else if (action === 'duck') pickDuck(ctx, arg);
   } else if (name === 'menu') {
     if (action === 'pick') pickMenu(ctx, arg?.path, arg?.mods);
@@ -2101,8 +2133,42 @@ async function grant(kinds, cb) {
   cb(true);
 }
 
+// ---- http:// 的网页先试 https:// (https-upgrade.js); https 打不开或网站自己跳回 http 就退回 http ----
+const httpsUp = createUpgrader();
+const upgradedNav = new WeakMap(); // 网页 -> 刚换成 https 的那次 { https, http }
+adblock.setUpgrade((url, d) => {
+  const up = httpsUp.upgrade(url);
+  if (up && d.webContents) upgradedNav.set(d.webContents, { https: up, http: url });
+  return up;
+});
+function httpFallback(wc, url) {
+  const up = upgradedNav.get(wc);
+  if (!up) return false;
+  let host;
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'https:' || u.hostname !== new URL(up.https).hostname) return false;
+    host = u.hostname;
+  } catch {
+    return false;
+  }
+  upgradedNav.delete(wc);
+  httpsUp.fellBack(host);
+  wc.loadURL(up.http).catch(() => {});
+  return true;
+}
+
 function setupSession(ses, p, count = false) {
   permsOf.set(ses, p);
+  // 网站自己从 https 跳回同一个网站的 http: 这个网站用 http (不然换过去又跳回来, 一直转)
+  ses.webRequest.onBeforeRedirect({ urls: ['https://*/*'] }, (d) => {
+    if (d.resourceType !== 'mainFrame') return;
+    try {
+      const a = new URL(d.url);
+      const b = new URL(d.redirectURL);
+      if (b.protocol === 'http:' && a.hostname === b.hostname) httpsUp.fellBack(a.hostname);
+    } catch {}
+  });
   adblock.attach(ses, { onBlocked: count ? () => stats?.add() : undefined }); // 只数平常窗口拦下的
   consent.attach(ses);
   gpc.attach(ses);
@@ -2143,8 +2209,13 @@ function setupSession(ses, p, count = false) {
 // ---- 网页一下子自动下载好几个文件: 像 Chrome, 第一个照下; 网页没被点过、没按过键又要下载就先问 (按网站记住) ----
 const dlLeft = new WeakMap(); // 网页 -> 还能不问就下几个 (没记 = 1)
 const GESTURE = new Set(['mouseDown', 'rawKeyDown', 'keyDown', 'touchStart']);
+const lastGesture = new WeakMap(); // 网页 -> 最后一次点、按键是什么时候 (弹出窗口要看)
 function watchGesture(wc) {
-  wc.on('input-event', (_e, ev) => { if (GESTURE.has(ev.type)) dlLeft.delete(wc); });
+  wc.on('input-event', (_e, ev) => {
+    if (!GESTURE.has(ev.type)) return;
+    dlLeft.delete(wc);
+    lastGesture.set(wc, Date.now());
+  });
   // 自己从地址栏、书签打开的网页重新算; 网页自己跳的不算 (不然下一个、跳一下、再下一个)
   wc.on('did-start-navigation', (e) => {
     if (!e.isMainFrame || e.isSameDocument) return;
@@ -2164,7 +2235,7 @@ ipcMain.on('zhixin-post', (e, url) => {
 });
 function cleanNav(wc, e, redirect = false) {
   if (!e.isMainFrame) return;
-  const clean = cleanUrl(e.url);
+  const clean = tidyNav(e.url);
   if (clean === e.url) return;
   const p = postNav.get(wc);
   if (p && Date.now() - p.at < 3000 && (redirect || p.url === e.url)) return;
@@ -2814,10 +2885,12 @@ ipcMain.on('pw', (e, action, arg) => {
   } else if (action === 'focus') {
     clearTimeout(ctx.pwTimer);
     if (tab !== activeTab(ctx) || tab.full || Date.now() < (ctx.pwQuiet || 0)) return;
-    const list = arg?.login ? pwds.forOrigin(origin).slice(0, 8) : [];
+    // 注册表单的密码框: 建议一个高强度密码 (无痕窗口不给: 存不下来, 用了就忘了), 不列存过的账号
+    const gen = arg?.newpw && !ctx.private ? makePassword(Number(arg?.maxlen) || 0) : null;
+    const list = arg?.login && !arg?.newpw ? pwds.forOrigin(origin).slice(0, 8) : [];
     // 登录了 DuckDuckGo 邮箱: 填邮箱的框列 Duck 地址 (存过账号的登录框只列账号, 注册的表单两样都列)
     const duckRows = !!arg?.email && duck.signedIn() && (!list.length || !!arg?.signup);
-    if (!list.length && !duckRows) return hidePwList(ctx);
+    if (!list.length && !duckRows && !gen) return hidePwList(ctx);
     const z = e.sender.getZoomFactor();
     const b = tab.view.getBounds();
     const w = ctx.win.getContentBounds().width;
@@ -2825,9 +2898,9 @@ ipcMain.on('pw', (e, action, arg) => {
     const x = Math.round(Math.max(8, Math.min(w - width - 8, b.x + (Number(arg?.left) || 0) * z)));
     const y = Math.round(b.y + (Number(arg?.bottom) || 0) * z + 4);
     const p = panelOf(ctx, 'pwlist');
-    ctx.pwFor = { tab, origin };
-    showPanel(ctx, p, { x, y, width, height: (list.length + (duckRows ? 2 : 0)) * 44 + 14 });
-    tellPanel(p, { list, duck: duckRows ? { personal: duck.personal() } : null });
+    ctx.pwFor = { tab, origin, gen };
+    showPanel(ctx, p, { x, y, width: gen ? Math.max(width, 280) : width, height: (list.length + (duckRows ? 2 : 0) + (gen ? 1 : 0)) * 44 + 14 });
+    tellPanel(p, { list, duck: duckRows ? { personal: duck.personal() } : null, gen });
   } else if (action === 'blur') {
     clearTimeout(ctx.pwTimer);
     ctx.pwTimer = setTimeout(() => {
@@ -2855,6 +2928,31 @@ function pickPw(ctx, id) {
   ctx.pwQuiet = Date.now() + 800; // 填完光标回到框里, 别又把列表弹出来
   wc.focus();
   wc.send('pw-fill', { username: login.username, password: login.password });
+}
+
+// 建议的高强度密码: 像 Safari 那样三段六个字母数字, 中间连字号 (好认、好抄); 大写、小写、数字都有。
+// 网页的框限了长度 (少于 20 个) 就不要连字号, 照限的长度
+const PW_CHARS = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 去掉了容易看错的 l、I、O、0、1
+function makePassword(maxlen = 0) {
+  const { randomInt } = require('node:crypto');
+  const n = maxlen > 0 && maxlen < 20 ? Math.max(8, maxlen) : 18;
+  for (;;) {
+    let raw = '';
+    for (let i = 0; i < n; i++) raw += PW_CHARS[randomInt(PW_CHARS.length)];
+    if (!/[a-z]/.test(raw) || !/[A-Z]/.test(raw) || !/[0-9]/.test(raw)) continue;
+    return n === 18 ? raw.match(/.{6}/g).join('-') : raw;
+  }
+}
+function pickGen(ctx) {
+  const f = ctx.pwFor;
+  if (!f?.gen) return;
+  f.picking = true;
+  const wc = f.tab.view.webContents;
+  hidePwList(ctx);
+  if (wc.isDestroyed() || originOf(wc.getURL()) !== f.origin) return;
+  ctx.pwQuiet = Date.now() + 800;
+  wc.focus();
+  wc.send('pw-gen-fill', f.gen);
 }
 
 // 点了 Duck 地址: 填进框里; 私密地址用掉先要好的那个, 再去要下一个
@@ -3024,7 +3122,7 @@ function createWindow({ restore = null, priv = false, tor: isTor = false, url = 
     minHeight: 300,
     show: !SHOT,
     title: T.name,
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1f1f22' : '#dedee3',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1a1916' : '#efeadf',
     autoHideMenuBar: true,
     ...(mac ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 14, y: 13 } } : {}),
     webPreferences: { preload: path.join(__dirname, 'preload.js') },
@@ -3442,6 +3540,7 @@ app.whenReady().then(() => {
       splitTab, unsplit, swapSides, pinTab, reopenClosed, createWindow, windows, closed,
       pageMenu, popupMenu, openFind, toggleDownloads, dl, activeTab,
       hist: () => hist, marks: () => marks, chromeOpts, danger, translator: () => translator, startTr, stopTr, openTr, sessionData, restoreSession, saveSessionNow, panels: (c) => c.panels, bookmarksChanged,
+      forgetGesture: (wc) => lastGesture.delete(wc), httpsUp, makePassword,
       adblock, perms: () => perms, fp: () => fp, elb: () => elb, pickElement, unblockEls, siteInfo, tor: () => tor, setTorTest: (fn) => { torTest = fn; }, trFetchOf, openTor, torSes: () => torSes, openPrivate, privateSes: () => privateSes, pwds: () => pwds, consent, fire,
       isDefault, duck: () => duck, favs: () => favs, stats: () => stats, favsChanged, adblockReady: () => adblock.ready(),
       turtle: () => turtle, stateOf, wenguSes: () => wenguSes, searchEngine, setEngine: (k) => { engineStore.data.engine = k; }, suggestRows, mainMenuItems, mainMenu, closeMenu, mediaAction, duplicateTab, closeMany, openDuckAi, duckQuery, duckAsked,

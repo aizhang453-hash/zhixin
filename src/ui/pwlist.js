@@ -1,5 +1,5 @@
 // 点进登录框时, 框下面列出这个网站存过的账号; 点一个就填进去。
-// 登录了 DuckDuckGo 邮箱, 填邮箱的框下面还有「用 Duck 地址」「生成私密 Duck 地址」。
+// 登录了 DuckDuckGo 邮箱, 填邮箱的框下面还有「用 Duck 地址」「生成私密 Duck 地址」; 注册表单的密码框下面是建议的密码。
 const T = strings(navigator.language, panel.platform);
 document.documentElement.lang = navigator.language;
 const accts = document.getElementById('accts');
@@ -24,6 +24,25 @@ function oneLine(icon, text, onPick) {
 
 panel.on((d) => {
   accts.textContent = '';
+  if (d.gen) {
+    const r = document.createElement('div');
+    r.className = 'acct';
+    r.innerHTML = KEY;
+    const box = document.createElement('div');
+    const name = document.createElement('div');
+    name.className = 'who';
+    name.textContent = T.pwSuggest;
+    const pw = document.createElement('div');
+    pw.className = 'dots gen';
+    pw.textContent = d.gen;
+    box.append(name, pw);
+    r.append(box);
+    r.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      panel.send('gen');
+    });
+    accts.append(r);
+  }
   for (const a of d.list) {
     const r = document.createElement('div');
     r.className = 'acct';

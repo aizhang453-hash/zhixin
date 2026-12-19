@@ -3,7 +3,8 @@
 // 网页临时做出来的后台小程序 (blob:、data: 网址的 worker) 开的时候也塞进去 (别家网站嵌进来的跟踪脚本只能这样开)。
 // 所以这个函数不能用外面的变量, 网页、worker 里都要能跑 (没有 window、document 的地方跳过)。
 //
-// 网站读画布、WebGL、声音这些数据时掺一点点杂音 (看不出、听不出), CPU 核数报 2 到真的之间;
+// 网站读画布、WebGL、声音这些数据时掺一点点杂音 (看不出、听不出), CPU 核数报 2 到真的之间, 内存报 4 到真的之间;
+// 语言只给第一个、设备列表换顺序、不给 WebGPU 的显卡名字、朗读的声音多一个假的 (这几样照 Brave 平常那档);
 // 每个网站不一样、每次打开程序不一样、平常和无痕和 Tor 窗口也不一样 → 网站没法靠这些数据跨网站认出你。
 // Tor 窗口是最严的一档 (cfg.mode 'strict'): 再报假的核数、内存、屏幕大小 (网页问屏幕的媒体查询也改)、不给显卡名字、电池。
 // 管不着的: 网站自己的后台小程序 (普通网址的 worker)、用字体量宽度认电脑、只写在样式 (CSS) 里的屏幕判断、懂行的网站能看出被动过手脚。
@@ -150,7 +151,71 @@ function farble(cfg, src, G = globalThis, shared = null) {
     if (strict || !(real > 2)) return 2;
     return 2 + (h(3) % (real - 1));
   });
-  if (strict) getter(Nav, 'deviceMemory', () => 8);
+  // 内存: 平常报 4 到真的之间 (照 Brave: 只在 2、4、8、16、32 里挑); 最严那档一律 8
+  getter(Nav, 'deviceMemory', (real) => {
+    if (strict) return 8;
+    const valid = [2, 4, 8, 16, 32];
+    let top = valid.indexOf(real);
+    if (top < 0) top = valid.length - 1;
+    if (top <= 1) return 4;
+    return valid[1 + (h(5) % top)];
+  });
+
+  // ---- 语言: 只告诉网站第一个 (跟请求里的 Accept-Language 一样), 电脑上还设了哪些语言不告诉 (照 Brave) ----
+  let langs = null;
+  getter(Nav, 'languages', (real) => {
+    if (!langs && real && real.length) langs = Object.freeze([real[0]]);
+    return langs || real;
+  });
+
+  // ---- 设备列表 (摄像头、麦克风、喇叭): 每个网站排的顺序不一样 (照 Brave) ----
+  if (has('MediaDevices')) {
+    wrap(G.MediaDevices.prototype, 'enumerateDevices', (t, self, args) => Reflect.apply(t, self, args).then((list) => {
+      const a = [...list];
+      for (let i = a.length - 1; i > 0; i--) {
+        const j = h(0x6d2b + i) % (i + 1);
+        [a[i], a[j]] = [a[j], a[i]];
+      }
+      return a;
+    }));
+  }
+
+  // ---- 显卡 (WebGPU): 不告诉网站是哪家、哪一款 (照 Brave) ----
+  if (has('GPUAdapterInfo')) {
+    for (const name of ['vendor', 'architecture', 'device', 'description']) getter(G.GPUAdapterInfo.prototype, name, () => '');
+  }
+
+  // ---- 朗读的声音: 真的那些后面多一个假的 (名字每个网站不一样; 照 Brave), 用它朗读就用默认的声音念 ----
+  if (has('SpeechSynthesis') && has('SpeechSynthesisVoice')) {
+    const VP = G.SpeechSynthesisVoice.prototype;
+    const fakes = new WeakMap(); // 假的声音 -> { 名字这些, 照着哪个真的 }
+    let fake = null;
+    const NAMES = ['Hubert', 'Vernon', 'Rudolph', 'Clayton', 'Irving', 'Wilson', 'Alva', 'Harley', 'Beauregard', 'Cleveland', 'Cecil', 'Reuben', 'Sylvester', 'Jasper'];
+    for (const name of ['name', 'voiceURI', 'lang', 'localService', 'default']) {
+      const d = Object.getOwnPropertyDescriptor(VP, name);
+      if (d && d.get) {
+        Object.defineProperty(VP, name, { ...d, get: proxy(d.get, { apply: (t, self, args) => (fakes.has(self) ? fakes.get(self)[name] : Reflect.apply(t, self, args)) }) });
+      }
+    }
+    wrap(G.SpeechSynthesis.prototype, 'getVoices', (t, self, args) => {
+      const list = Reflect.apply(t, self, args);
+      const base = list.find((v) => v.default) || list[0];
+      if (!base) return list;
+      if (!fake) {
+        fake = Object.create(VP);
+        const nm = NAMES[h(7) % NAMES.length];
+        fakes.set(fake, { name: nm, voiceURI: nm, lang: base.lang, localService: base.localService, default: false, real: base });
+      }
+      return [...list, fake];
+    });
+    if (has('SpeechSynthesisUtterance')) {
+      const UP = G.SpeechSynthesisUtterance.prototype;
+      const d = Object.getOwnPropertyDescriptor(UP, 'voice');
+      if (d && d.set) {
+        Object.defineProperty(UP, 'voice', { ...d, set: proxy(d.set, { apply: (t, self, args) => Reflect.apply(t, self, [fakes.has(args[0]) ? fakes.get(args[0]).real : args[0]]) }) });
+      }
+    }
+  }
 
   // ---- 最严那档: 屏幕报成网页窗口那么大 (真的屏幕多大、窗口在哪不告诉网站), 电池报插着电满的 ----
   const win = G.window === G ? G : null; // 网页的窗口 (worker 里没有)

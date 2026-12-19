@@ -1,26 +1,32 @@
 :root {
   color-scheme: light dark;
-  --strip: #dedee3;      /* 标签页那一排的底色 */
-  --bg: #f7f7f9;         /* 选中的标签和工具栏 */
-  --fg: #1f1f1f;
-  --dim: #55565b;        /* 没选中的标签的字 */
+  /* 「宣纸」: 暖白的纸色, 新芽绿 */
+  --strip: #efeadf;      /* 标签页那一排的底色 */
+  --bg: #faf8f3;         /* 选中的标签和工具栏 */
+  --fg: #2b2a26;
+  --dim: #6f6a5f;        /* 没选中的标签的字 */
   --field: #ffffff;
-  --hover: rgba(0, 0, 0, 0.07);
-  --tab-hover: rgba(255, 255, 255, 0.55);
-  --line: #d6d6db;
-  --accent: #1a73e8;
+  --field-line: #e3dccd; /* 地址栏的边 */
+  --hover: rgba(90, 70, 30, 0.08);
+  --tab-hover: rgba(255, 255, 255, 0.5);
+  --line: #e3dccd;
+  --accent: #3d8c5c;
+  --icon: #57534a;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --strip: #1f1f22;
-    --bg: #2f2f33;
-    --fg: #e8e8ea;
-    --dim: #a5a5ab;
-    --field: #1c1c1f;
-    --hover: rgba(255, 255, 255, 0.09);
-    --tab-hover: rgba(255, 255, 255, 0.06);
-    --line: #3a3a3e;
-    --accent: #8ab4f8;
+    /* 深色: 墨色 */
+    --strip: #1a1916;
+    --bg: #262420;
+    --fg: #ece7dc;
+    --dim: #a8a194;
+    --field: #1d1c19;
+    --field-line: #3b372f;
+    --hover: rgba(255, 240, 210, 0.08);
+    --tab-hover: rgba(255, 240, 210, 0.05);
+    --line: #3b372f;
+    --accent: #7cc796;
+    --icon: #cfc8ba;
   }
 }
 
@@ -81,7 +87,7 @@ body.tab-drag .strip { -webkit-app-region: no-drag; } /* 拖标签时别变成�
   align-items: center;
   gap: 8px;
   padding: 0 6px 0 12px;
-  border-radius: 9px 9px 0 0;
+  border-radius: 10px 10px 0 0;
   color: var(--dim);
   overflow: hidden;
 }
@@ -92,7 +98,24 @@ body.tab-drag .strip { -webkit-app-region: no-drag; } /* 拖标签时别变成�
 .tab.split:not(.lit) { background: var(--tab-hover); }
 .tab.split-l { border-top-right-radius: 0; }
 .tab.split-r { border-top-left-radius: 0; }
-.tab.dragging { z-index: 1; }
+.tab.dragging { z-index: 2; }
+/* 选中的标签底下两个角往外弯, 跟工具栏连成一片 */
+.tab.lit { overflow: visible; z-index: 1; }
+.tab.lit::after {
+  content: '';
+  position: absolute;
+  left: -10px;
+  right: -10px;
+  bottom: 0;
+  height: 10px;
+  pointer-events: none;
+  background:
+    radial-gradient(circle at 0 0, transparent 9.5px, var(--bg) 10px) left bottom / 10px 10px no-repeat,
+    radial-gradient(circle at 100% 0, transparent 9.5px, var(--bg) 10px) right bottom / 10px 10px no-repeat;
+}
+/* 分屏的两个连在一起, 中间不弯 */
+.tab.lit.split-l::after { background: radial-gradient(circle at 0 0, transparent 9.5px, var(--bg) 10px) left bottom / 10px 10px no-repeat; }
+.tab.lit.split-r::after { background: radial-gradient(circle at 100% 0, transparent 9.5px, var(--bg) 10px) right bottom / 10px 10px no-repeat; }
 /* 没选中的标签之间、分屏的两个中间一条细线 */
 .tab:not(.lit):not(.split) + .tab:not(.lit):not(.split)::before,
 .tab.split-r::before {
@@ -199,7 +222,8 @@ body.tab-drag .strip { -webkit-app-region: no-drag; } /* 拖标签时别变成�
 }
 .bar button:hover:not(:disabled) { background: var(--hover); }
 .bar button:disabled { opacity: 0.3; }
-.bar button svg { width: 18px; height: 18px; }
+.bar button svg { width: 18px; height: 18px; stroke-width: 1.75; }
+.bar button { color: var(--icon); }
 #reload .i-stop { display: none; }
 body.loading #reload .i-stop { display: block; }
 body.loading #reload .i-reload { display: none; }
@@ -216,8 +240,8 @@ body.loading #reload .i-reload { display: none; }
   min-width: 0;
   height: 32px;
   padding: 0 14px;
-  border: 1px solid transparent;
-  border-radius: 16px;
+  border: 1px solid var(--field-line);
+  border-radius: 10px;
   outline: none;
   background: var(--field);
   color: var(--fg);
@@ -225,7 +249,7 @@ body.loading #reload .i-reload { display: none; }
   font-size: 14px;
   user-select: text;
 }
-#addr:focus { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+#addr:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
 
 #progress {
   position: absolute;
@@ -280,7 +304,7 @@ body.resizing { cursor: col-resize; }
   box-sizing: border-box;
   height: 24px;
   padding: 0 5px;
-  border-radius: 12px;
+  border-radius: 7px;
   color: var(--dim);
   display: flex;
   align-items: center;
@@ -295,7 +319,7 @@ body.resizing { cursor: col-resize; }
 #star {
   width: 26px;
   height: 24px;
-  border-radius: 12px;
+  border-radius: 7px;
   color: var(--dim);
 }
 #star[hidden] { display: none; }
@@ -305,7 +329,7 @@ body.resizing { cursor: col-resize; }
 #tr {
   width: 26px;
   height: 24px;
-  border-radius: 12px;
+  border-radius: 7px;
   color: var(--dim);
 }
 #tr[hidden] { display: none; }
@@ -315,7 +339,7 @@ body.resizing { cursor: col-resize; }
   height: 22px;
   width: auto;
   padding: 0 9px;
-  border-radius: 11px;
+  border-radius: 7px;
   background: var(--hover);
   font: inherit;
   font-size: 12px;
@@ -378,7 +402,7 @@ body.has-bm .bar { border-bottom-color: transparent; }
   align-items: center;
   gap: 6px;
   padding: 0 8px;
-  border-radius: 12px;
+  border-radius: 7px;
   font: inherit;
   font-size: 12px;
 }
@@ -417,7 +441,9 @@ body.private {
   --hover: rgba(255, 255, 255, 0.09);
   --tab-hover: rgba(255, 255, 255, 0.06);
   --line: #3a3a3e;
+  --field-line: #3a3a3e;
   --accent: #a78bfa;
+  --icon: #d6d6da;
 }
 /* Tor 窗口: 深紫色 */
 body.private.tor {
@@ -425,6 +451,7 @@ body.private.tor {
   --bg: #2a2040;
   --field: #1c1430;
   --line: #3d3256;
+  --field-line: #3d3256;
   --accent: #c4a7ff;
 }
 body.tor #private-mark { color: var(--accent); }

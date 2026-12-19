@@ -1,22 +1,23 @@
 /* 浮在网页上面的小窗: 找字的框、下载列表 */
 :root {
   color-scheme: light dark;
-  --bg: #ffffff;
-  --fg: #1f1f1f;
-  --muted: #70757a;
-  --line: #d6d6db;
-  --hover: rgba(0, 0, 0, 0.06);
-  --accent: #1a73e8;
-  --bad: #c5221f;
+  /* 「宣纸」 */
+  --bg: #fdfcf8;
+  --fg: #2b2a26;
+  --muted: #7a7467;
+  --line: #e3dccd;
+  --hover: rgba(90, 70, 30, 0.07);
+  --accent: #3d8c5c;
+  --bad: #b3261e;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #2f2f33;
-    --fg: #e8e8ea;
-    --muted: #a5a5ab;
-    --line: #4a4a50;
-    --hover: rgba(255, 255, 255, 0.08);
-    --accent: #8ab4f8;
+    --bg: #2a2823;
+    --fg: #ece7dc;
+    --muted: #a39d8f;
+    --line: #433e35;
+    --hover: rgba(255, 240, 210, 0.08);
+    --accent: #7cc796;
     --bad: #f28b82;
   }
 }
@@ -32,7 +33,7 @@ html, body {
 body {
   box-sizing: border-box;
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: 12px;
 }
 button {
   padding: 0;
@@ -149,7 +150,7 @@ body.none #count { color: var(--bad); }
 .bubble .btns button {
   height: 30px;
   padding: 0 16px;
-  border-radius: 15px;
+  border-radius: 8px;
   font: inherit;
   font-size: 13px;
 }
@@ -197,7 +198,7 @@ body.none #count { color: var(--bad); }
   font-size: 13px;
 }
 .opt span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.opt .small { height: 26px; padding: 0 12px; border-radius: 13px; border: 1px solid var(--line); font: inherit; font-size: 12px; }
+.opt .small { height: 26px; padding: 0 12px; border-radius: 7px; border: 1px solid var(--line); font: inherit; font-size: 12px; }
 .bubble .switch {
   appearance: none;
   flex: none;
@@ -265,6 +266,7 @@ body.none #count { color: var(--bad); }
 .acct > div { min-width: 0; }
 .who { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dots { font-size: 12px; color: var(--muted); letter-spacing: 1px; }
+.dots.gen { letter-spacing: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; user-select: none; }
 /* 网页翻译的小框 */
 .tr .langs { display: flex; align-items: center; gap: 8px; }
 .tr .langs select { flex: 1; min-width: 0; margin-top: 0; }
@@ -276,8 +278,8 @@ body.none #count { color: var(--bad); }
 /* 网页全屏时的提示「按 Esc 退出全屏」: 深色, 深浅色系统都一样 */
 body.fullnote {
   border: 0;
-  background: #2b2c2f;
-  color: #ffffff;
+  background: #2b2924;
+  color: #f5f1e8;
   font-size: 14px;
   display: flex;
   align-items: center;

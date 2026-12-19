@@ -6,7 +6,7 @@ const { ipcMain, net } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { ElectronBlocker, adsAndTrackingLists } = require('@ghostery/adblocker-electron');
-const { cleanUrl } = require('./cleanurl.js');
+const { tidyNav } = require('./cleanurl.js');
 const { parse } = require('tldts-experimental');
 
 const PRELOAD = require.resolve('@ghostery/adblocker-electron-preload');
@@ -22,6 +22,7 @@ let blocker = null;
 let pausedStore = null;
 let cancelAlso = null; // 测试用: 这些网址也挡掉
 let guard = null; // 危险网站: 给 true 就挡掉 (main.js 换成警告页)
+let upgrade = null; // http:// 的网页先试 https:// (main.js 给; 给网址就换成它)
 
 const hostOf = (url) => {
   try {
@@ -46,7 +47,8 @@ function attach(session, { onBlocked } = {}) {
     if (cancelAlso && cancelAlso(d.url)) return cb({ cancel: true });
     if (guard && (d.resourceType === 'mainFrame' || d.resourceType === 'subFrame') && guard(d)) return cb({ cancel: true });
     if (d.resourceType === 'mainFrame' && d.method === 'GET') {
-      const clean = cleanUrl(d.url); // 网址里的跟踪尾巴, 还没发出去就去掉
+      let clean = tidyNav(d.url); // 跳转跟踪直接去真的网页, 网址里的跟踪尾巴还没发出去就去掉
+      clean = upgrade?.(clean, d) || clean;
       if (clean !== d.url) return cb({ redirectURL: clean });
     }
     if (!blocker || !/^(https?|wss?):/i.test(d.url) || pagePaused(d.webContents)) return cb({});
@@ -139,6 +141,9 @@ module.exports = {
   },
   setCancelAlso(fn) {
     cancelAlso = fn;
+  },
+  setUpgrade(fn) {
+    upgrade = fn;
   },
   setGuard(fn) {
     guard = fn;
