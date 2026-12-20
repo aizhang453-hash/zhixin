@@ -324,6 +324,23 @@ module.exports = async function shoot(dir, ctx, f) {
     await settle();
     check('温故里换页: 还在这个标签、能后退', wwc().getURL() === 'wengu://app/#/read' && wwc().navigationHistory.canGoBack());
     await cap('w3-wengu-read.png');
+    // 温故的公共卫生: 让电脑找数在后台 (Worker) 算, 在 wengu:// 里也要能用
+    {
+      const wjs = (c) => wwc().executeJavaScript(c);
+      await wjs(`location.hash = '#/health/school'`);
+      await settle();
+      await wjs(`[...document.querySelectorAll('.health-chips .chip')].find((b) => b.textContent === '简单模型').click(); 0`);
+      await wait(300);
+      await wjs(`document.querySelector('.school-fit button').click(); 0`);
+      let fit = '';
+      for (let i = 0; i < 50 && !fit.includes('最合适'); i++) {
+        await wait(200);
+        fit = await wjs(`document.querySelector('.school-fit .epi-compare:not([hidden])')?.textContent || ''`);
+      }
+      const r0 = await wjs(`document.querySelector('.epi-num strong')?.textContent || ''`);
+      check('温故的公共卫生: 让电脑找最合适的数 (后台算) 能用', fit.includes('最合适') && r0 === '3.8', `${fit} R0 ${r0}`);
+      await cap('w3-wengu-health.png');
+    }
 
     // 工具栏的温故按钮: 这个窗口里开着温故就换过去
     f.commands.newTab(ctx);
