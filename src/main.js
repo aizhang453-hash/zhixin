@@ -457,6 +457,7 @@ function addTab(ctx, url = HOME_URL, { background = false, after = null, at = nu
 function selectTab(ctx, id) {
   const tab = ctx.tabs.find((t) => t.id === id);
   if (!tab) return;
+  if (ctx.share && ctx.share.tab.id !== id) answerShare(ctx, null); // 挑共享什么的时候换了标签: 算取消
   const now = Date.now();
   const before = activeTab(ctx);
   for (const t of [before, before && partnerOf(ctx, before), tab, partnerOf(ctx, tab)]) {
@@ -766,6 +767,7 @@ function wireTab(ctx, tab) {
   watchGesture(wc);
   // 换了网页: 还没回答的权限询问算不允许
   wc.on('did-start-navigation', (e) => {
+    if (e.isMainFrame && !e.isSameDocument && ctx.share?.tab === tab) answerShare(ctx, null); // 挑共享什么的时候网页换了: 算取消
     if (e.isMainFrame && !e.isSameDocument && tab.permQ?.length) {
       refusePending(tab);
       updatePerm(ctx);
@@ -1389,6 +1391,9 @@ ipcMain.on('panel', (e, action, arg) => {
     }
   } else if (name === 'perm') {
     if (action === 'allow' || action === 'block') answerPerm(ctx, action === 'allow');
+  } else if (name === 'share') {
+    if (action === 'pick') answerShare(ctx, arg);
+    else if (action === 'cancel') answerShare(ctx, null);
   } else if (name === 'translate') {
     const tab = activeTab(ctx);
     if (action === 'go' && arg) startTr(ctx, tab, String(arg.from), String(arg.to));
@@ -2317,12 +2322,14 @@ function setupSession(ses, p, count = false) {
   ses.registerPreloadScript({ type: 'frame', filePath: path.join(__dirname, 'fp-preload.js') }); // 防指纹 (掺杂音)
   ses.registerPreloadScript({ type: 'service-worker', filePath: path.join(__dirname, 'fp-sw-preload.js') }); // service worker 里也掺
   fpServiceWorkers(ses);
+  ses.setDisplayMediaRequestHandler((req, cb) => askShare(ses, req, cb), { useSystemPicker: mac && !SHOT }); // 共享屏幕 (测试时不弹系统的选择窗口)
   dl.track(ses, downloadsChanged, { priv: ses !== session.defaultSession, gate: dlGate }); // 无痕、Tor 窗口的下载只列在那种窗口里
   ses.setPermissionRequestHandler((wc, permission, cb, details) => {
     if (ALWAYS.has(permission)) return cb(true);
     const origin = originOf(details.requestingUrl || wc.getURL());
     const where = tabOfWc(wc);
     if (!origin || !where) return cb(false);
+    if (permission === 'display-capture') return cb(true); // 共享屏幕: 挑共享什么的那一下就算同意 (像 Chrome), 不另外问
     if (permission === 'openExternal') {
       const url = details.externalURL || '';
       const appName = url && app.getApplicationNameForProtocol(url);
@@ -2338,6 +2345,7 @@ function setupSession(ses, p, count = false) {
   });
   ses.setPermissionCheckHandler((_wc, permission, requestingOrigin, details) => {
     if (ALWAYS.has(permission)) return true;
+    if (permission === 'display-capture') return !!originOf(requestingOrigin || '');
     const kinds = kindsOf(permission, details);
     const origin = originOf(requestingOrigin || '');
     return !!kinds && !!origin && kinds.every((k) => p.get(origin, k) === 'allow');
@@ -2415,6 +2423,91 @@ function refusePending(tab) {
   const q = tab.permQ || [];
   tab.permQ = [];
   for (const r of q) r.cb(false);
+  for (const c of windows.values()) if (c.share?.tab === tab) answerShare(c, null); // 要共享屏幕的网页换了、关了: 算取消
+}
+
+// ---- 网站要共享屏幕 (getDisplayMedia, 像谷歌 Meet 的「共享屏幕」): 苹果电脑 (macOS 15 起) 用系统自带的选择窗口, 不进这里;
+// 系统给不了时 (还有 Windows) 用知新自己的小框挑: 同一种窗口里的标签页、窗口、整个屏幕。挑的那一下就算同意 ----
+const SHARE_W = 660;
+const SHARE_H = 480;
+let shareSources = (opts) => require('electron').desktopCapturer.getSources(opts); // 测试时换掉 (真的苹果会问「录屏」权限)
+const thumb = (img) => (img && !img.isEmpty() ? img.resize({ width: 320 }).toDataURL() : null);
+async function askShare(ses, req, cb) {
+  let done = false;
+  const answer = (streams) => {
+    if (done) return;
+    done = true;
+    try {
+      cb(streams);
+    } catch (e) {
+      if (SHOT) console.log('共享屏幕回答出错', e.message); // 网页已经没了
+    }
+  };
+  let wc = null;
+  try {
+    wc = req.frame ? webContents.fromFrame(req.frame) : null;
+  } catch {}
+  const where = wc && tabOfWc(wc);
+  if (!where || !req.videoRequested) return answer(null);
+  const { ctx, tab } = where;
+  if (ctx.share) answerShare(ctx, null); // 上一个还没挑的: 算取消
+  const share = { answer, tab, req, items: new Map() };
+  ctx.share = share;
+  const groups = { tab: [], window: [], screen: [] };
+  // 标签页: 跟它同一种窗口 (平常 / 无痕 / Tor) 的, 正在看的窗口排前面
+  const wins = [ctx, ...[...windows.values()].filter((c) => c !== ctx && c.ses === ses)];
+  const tabs = wins.flatMap((c) => c.tabs).filter((t) => !t.wengu && !t.asleep && !t.view.webContents.isDestroyed() && isWeb(t.view.webContents.getURL())).slice(0, 40);
+  const shots = await Promise.all(tabs.map((t) => Promise.race([
+    t.view.webContents.capturePage(undefined, { stayHidden: true }).then(thumb, () => null),
+    new Promise((r) => setTimeout(() => r(null), 1500)),
+  ])));
+  tabs.forEach((t, i) => {
+    const id = 'tab:' + t.id;
+    share.items.set(id, { tab: t });
+    groups.tab.push({ id, name: tabTitle(t), thumb: shots[i], icon: /^data:image\//.test(t.icon || '') ? t.icon : null });
+  });
+  // 窗口、整个屏幕 (苹果电脑上要先在系统设置里允许录屏, 没允许就是空的)
+  let srcs = [];
+  try {
+    srcs = await shareSources({ types: ['window', 'screen'], thumbnailSize: { width: 320, height: 200 } });
+  } catch {}
+  for (const s of srcs || []) {
+    const screen = String(s.id).startsWith('screen:');
+    share.items.set(s.id, { id: s.id, name: s.name, screen });
+    groups[screen ? 'screen' : 'window'].push({ id: s.id, name: screen ? '' : s.name, thumb: thumb(s.thumbnail) });
+  }
+  if (groups.screen.length === 1) groups.screen[0].name = T.shareWholeScreen;
+  else groups.screen.forEach((x, i) => { x.name = T.shareScreenN.replace('%n', i + 1); });
+  if (ctx.share !== share || done || ctx.win.isDestroyed()) return answer(null); // 等的时候取消了
+  const p = ctx.panels.share || panelOf(ctx, 'share');
+  const b = tab.view.getBounds();
+  const width = Math.min(SHARE_W, Math.max(320, b.width - 24));
+  const height = Math.min(SHARE_H, Math.max(260, b.height - 16));
+  if (activeTab(ctx) !== tab) selectTab(ctx, tab.id);
+  showPanel(ctx, p, { x: Math.round(b.x + (b.width - width) / 2), y: b.y + 8, width, height });
+  let host = '';
+  try {
+    host = new URL(req.securityOrigin || wc.getURL()).host;
+  } catch {}
+  tellPanel(p, { host, groups }, true);
+}
+function answerShare(ctx, id) {
+  const s = ctx.share;
+  if (!s) return;
+  ctx.share = null;
+  if (ctx.panels.share?.shown) hidePanel(ctx.panels.share);
+  const item = id ? s.items.get(String(id)) : null;
+  if (!item) return s.answer(null);
+  if (item.tab) {
+    const w = item.tab.view.webContents;
+    if (w.isDestroyed()) return s.answer(null);
+    // 像 Chrome: 换到要共享的那个标签 (在后面的标签不画画面, 网页那边一直等不到)
+    const owner = [...windows.values()].find((c) => c.tabs.includes(item.tab));
+    if (owner && activeTab(owner) !== item.tab && partnerOf(owner, activeTab(owner)) !== item.tab) selectTab(owner, item.tab.id);
+    if (owner && owner !== ctx && !SHOT) owner.win.focus();
+    return s.answer({ video: w.mainFrame, ...(s.req.audioRequested ? { audio: w.mainFrame } : {}) }); // 标签页的声音一起
+  }
+  s.answer({ video: { id: item.id, name: item.name }, ...(s.req.audioRequested && item.screen && process.platform === 'win32' ? { audio: 'loopback' } : {}) }); // 整个屏幕的声音只有 Windows 能给
 }
 
 // 正在看的标签有没回答的询问: 在地址栏左边下面弹个小框
@@ -3387,6 +3480,7 @@ function createWindow({ restore = null, priv = false, tor: isTor = false, url = 
     remember({ tabs, active: Math.max(0, tabs.indexOf(act)), bounds: win.getNormalBounds() });
   });
   win.on('closed', () => {
+    if (ctx.share) answerShare(ctx, null);
     windows.delete(id);
     if (lastNormal === ctx) lastNormal = null;
     saveSessionSoon();
@@ -3760,7 +3854,7 @@ app.whenReady().then(() => {
       pageMenu, popupMenu, openFind, toggleDownloads, dl, activeTab,
       hist: () => hist, marks: () => marks, chromeOpts, danger, translator: () => translator, startTr, stopTr, openTr, sessionData, restoreSession, saveSessionNow, panels: (c) => c.panels, bookmarksChanged,
       forgetGesture: (wc) => lastGesture.delete(wc), httpsUp, makePassword,
-      adblock, perms: () => perms, fp: () => fp, elb: () => elb, pickElement, unblockEls, siteInfo, tor: () => tor, newTorCircuit, onionHeaders, forget: () => forget, forgetSweep, siteChange, sleepCheck, sleepTab, tabTitle, setTorTest: (fn) => { torTest = fn; }, trFetchOf, openTor, torSes: () => torSes, openPrivate, privateSes: () => privateSes, pwds: () => pwds, consent, fire,
+      adblock, perms: () => perms, fp: () => fp, elb: () => elb, pickElement, unblockEls, siteInfo, tor: () => tor, newTorCircuit, onionHeaders, forget: () => forget, forgetSweep, siteChange, sleepCheck, sleepTab, tabTitle, answerShare, setShareSources: (fn) => { shareSources = fn; }, setTorTest: (fn) => { torTest = fn; }, trFetchOf, openTor, torSes: () => torSes, openPrivate, privateSes: () => privateSes, pwds: () => pwds, consent, fire,
       isDefault, duck: () => duck, favs: () => favs, stats: () => stats, favsChanged, adblockReady: () => adblock.ready(),
       turtle: () => turtle, stateOf, wenguSes: () => wenguSes, searchEngine, setEngine: (k) => { engineStore.data.engine = k; }, suggestRows, mainMenuItems, mainMenu, closeMenu, mediaAction, duplicateTab, closeMany, openDuckAi, duckQuery, duckAsked,
     });

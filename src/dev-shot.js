@@ -274,7 +274,9 @@ module.exports = async function shoot(dir, ctx, f) {
           if (!dark) return;
           for (let dy = 0; dy < k; dy++) y.fill(16, (y0 + r * k + dy) * W + x0 + c * k, (y0 + r * k + dy) * W + x0 + (c + 1) * k);
         }));
-        fs.writeFileSync(camFile, Buffer.concat([Buffer.from(`YUV4MPEG2 W${W} H${H} F30:1 Ip A1:1 C420jpeg\nFRAME\n`), y, Buffer.alloc((W * H) / 2, 128)]));
+        // 先写到旁边再换过去: 假摄像头正读着的时候不会读到写了一半的文件 (全部检查里偶尔「打不开摄像头」)
+        fs.writeFileSync(camFile + '.new', Buffer.concat([Buffer.from(`YUV4MPEG2 W${W} H${H} F30:1 Ip A1:1 C420jpeg\nFRAME\n`), y, Buffer.alloc((W * H) / 2, 128)]));
+        fs.renameSync(camFile + '.new', camFile);
       };
       const wjs = (c) => wwc().executeJavaScript(c);
       await wjs(`location.hash = '#/sync'`);
@@ -586,6 +588,91 @@ module.exports = async function shoot(dir, ctx, f) {
     await settle();
   }
 
+  // 网站要共享屏幕: 知新自己的选择小框 (测试时不用系统的), 挑标签页共享; 取消、换标签、网页换了都算不共享
+  async function shareChecks() {
+    const T = require('./ui/strings.js')(app.getLocale(), process.platform);
+    const { nativeImage, session: S6 } = require('electron');
+    S6.defaultSession.protocol.handle('https', (req) => (new URL(req.url).hostname.endsWith('share.test')
+      ? new Response(`<title>${new URL(req.url).hostname}</title><h1>${new URL(req.url).hostname}</h1><p id="c"></p><script>setInterval(() => { c.textContent = Date.now(); }, 50)</script>`, { headers: { 'content-type': 'text/html' } })
+      : S6.defaultSession.fetch(req, { bypassCustomProtocolHandlers: true })));
+    f.setShareSources(async () => [ // 假的 (真的苹果会问录屏权限)
+      { id: 'window:7:0', name: '假的窗口', thumbnail: nativeImage.createEmpty() },
+      { id: 'screen:1:0', name: 'Screen 1', thumbnail: nativeImage.createEmpty() },
+    ]);
+    const sh0 = f.activeTab(ctx);
+    const sa = f.addTab(ctx, 'https://a.share.test/');
+    await settle();
+    const sb = f.addTab(ctx, 'https://b.share.test/', { background: true });
+    await settle();
+    f.selectTab(ctx, sa.id);
+    await settle();
+    const pjs = (js) => sa.view.webContents.executeJavaScript(js, true);
+    const shareP = () => f.panels(ctx).share;
+    const shareJs = (js) => shareP().view.webContents.executeJavaScript(js);
+    const startShare = async () => {
+      await pjs(`window.sh = null; window.shareN = (window.shareN || 0) + 1; { const n = window.shareN;
+        navigator.mediaDevices.getDisplayMedia({ video: true, audio: true }).then((s) => { window.st = s; if (n === window.shareN) window.sh = 'ok:' + s.getVideoTracks().length + ':' + s.getAudioTracks().length; },
+          (e) => { if (n === window.shareN) window.sh = 'err:' + e.name; }); } 0`);
+      for (let i = 0; i < 40 && !(shareP()?.shown && (await shareJs(`document.querySelectorAll('.item').length`).catch(() => 0))); i++) await wait(150);
+    };
+    const result = async () => {
+      let r = null;
+      for (let i = 0; i < 60 && !(r = await pjs('window.sh').catch(() => null)); i++) await wait(150);
+      return r;
+    };
+    const denied = (r) => /^err:(NotAllowedError|AbortError)$/.test(r || ''); // 不给的时候 Electron 报 AbortError
+    await startShare();
+    const segs = shareP()?.shown ? await shareJs(`[...document.querySelectorAll('#seg button')].map((b) => b.textContent).join()`) : '';
+    const tabIds = shareP()?.shown ? await shareJs(`[...document.querySelectorAll('.item')].map((b) => b.dataset.id).join()`) : '';
+    check('网站要共享屏幕: 弹出知新的选择小框, 写着跟谁共享', shareP()?.shown && (await shareJs(`head.textContent`)) === T.shareAsk.replace('%s', 'a.share.test'));
+    check('选择小框: 标签页、窗口、整个屏幕三样, 标签页里有这个窗口的标签', segs === [T.shareTabs, T.shareWindows, T.shareScreens].join() && tabIds.includes('tab:' + sa.id) && tabIds.includes('tab:' + sb.id), segs + ' ' + tabIds);
+    await cap('share-picker.png');
+    await shareJs(`document.querySelector('#seg button[data-kind="screen"]').click(); 0`);
+    check('整个屏幕那一页: 名字是「整个屏幕」', (await shareJs(`[...document.querySelectorAll('.item .name')].map((x) => x.textContent).join()`)) === T.shareWholeScreen);
+    await shareJs(`document.querySelector('#seg button[data-kind="tab"]').click(); document.querySelector('[data-id="tab:${sb.id}"]').click(); document.getElementById('ok').click(); 0`);
+    const r1 = await result();
+    check('挑了另一个标签页点「共享」: 网页拿到了画面和声音, 小框收起, 换到了那个标签 (像 Chrome)', r1 === 'ok:1:1' && !shareP().shown && sb.view.webContents.isBeingCaptured() && f.activeTab(ctx) === sb, String(r1));
+    f.selectTab(ctx, sa.id);
+    await wait(500);
+    const frames = await pjs(`new Promise((res) => { const v = document.createElement('video'); v.muted = true; v.srcObject = window.st; document.body.append(v); v.play();
+      let n = 0; const tick = () => { n++; v.requestVideoFrameCallback(tick); }; v.requestVideoFrameCallback(tick); setTimeout(() => { v.remove(); res(n); }, 2000); })`);
+    check('换回原来的标签: 共享的那个在后面照样有画面', frames > 5, String(frames));
+    await pjs(`window.st && window.st.getTracks().forEach((t) => t.stop()); 0`);
+    await startShare();
+    await shareJs(`document.getElementById('cancel').click(); 0`);
+    const r2 = await result();
+    check('点「取消」: 网页拿不到', denied(r2) && !shareP().shown, String(r2));
+    await startShare();
+    f.selectTab(ctx, sb.id);
+    const r3 = await result();
+    check('挑的时候换了标签: 算取消, 小框收起', denied(r3) && !shareP().shown, String(r3));
+    f.selectTab(ctx, sa.id);
+    await settle();
+    await startShare();
+    f.go('https://c.share.test/');
+    await settle();
+    check('挑的时候网页换了: 算取消, 小框收起', !shareP().shown);
+    for (const t of [sa, sb]) {
+      f.closeTab(ctx, t.id);
+      f.closed.pop();
+    }
+    S6.defaultSession.protocol.unhandle('https');
+    f.selectTab(ctx, sh0.id);
+    await settle();
+  }
+
+  // BROWSER_SHOT_SHARE=1: 只跑共享屏幕这一段
+  if (process.env.BROWSER_SHOT_SHARE) {
+    try {
+      await settle();
+      await shareChecks();
+      console.log(failed ? `有 ${failed} 处不对` : '全部对');
+    } catch (e) {
+      console.error('测试出错', e);
+    }
+    app.quit();
+    return;
+  }
   // BROWSER_SHOT_FP=1: 只跑防指纹这一段
   if (process.env.BROWSER_SHOT_FP) {
     try {
@@ -2141,6 +2228,8 @@ module.exports = async function shoot(dir, ctx, f) {
       S5.protocol.unhandle('https');
       await settle();
     }
+
+    await shareChecks();
 
     // ---- 网页开的小窗口 (登录那种): 只许网页、空白页; 小窗口里再开的照样管 ----
     {
