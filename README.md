@@ -9,8 +9,9 @@
 Windows 上:
 
 - 不用安装: 把压缩包整个解压, 双击里面的 `Zhixin.exe`
-- 程序没有正式签名, 第一次打开时 Windows 可能会拦一下: 点「更多信息」, 再点「仍要运行」
-- 还不会自动更新, 出了新版要自己重新下载 (苹果版会自动更新)
+- 程序没有正式签名, 第一次打开时 Windows 可能会拦一下: 点「更多信息」, 再点「仍要运行」。开着 Windows 11「智能应用控制」的电脑可能直接不让打开
+- 会自动更新 (v0.9.0 还不会, 之后的版本才会): 在后台下载好, 退出再打开就是新版本。新版本在这台电脑上打不开就不换, 还用旧的
+- 自动更新要能往知新的文件夹里写东西, 所以别放在 Program Files 里
 - 还不能设为默认浏览器, 也不能从 Chrome 导入密码
 
 ## 开发
@@ -21,8 +22,9 @@ Windows 上:
 - 单元测试: `npm test`
 - 全部自动检查 (会开测试窗口、截图, 约 10 分钟): `BROWSER_SHOT=<放截图的文件夹> npx electron .` (Windows 上在 Git Bash 里跑)
 - 打包苹果版: `npm run mac` (在 `dist.noindex/mac-arm64/Zhixin.app`)
-- 打包 Windows 版: 在 Git Bash 里 `npm run win` (在 `dist.noindex/win-unpacked/Zhixin.exe` 和 `dist.noindex/Zhixin-版本-win.zip`; 传到发布页时改名成 `Zhixin-版本-win-x64.zip`)
+- 打包 Windows 版: 在 Git Bash 里 `npm run win` (在 `dist.noindex/win-unpacked/Zhixin.exe` 和 `dist.noindex/Zhixin-版本-win-x64.zip`, 自动更新用的, 传到发布页)
 - 发布苹果版 (自动更新用的 zip): `scripts/release-mac.sh`, 把 `dist.noindex/Zhixin-版本-mac-arm64.zip` 传到 GitHub 发布页
+- 每次发新版, 苹果和 Windows 的 zip 都要传: 少了哪个, 那种电脑就不会更新
 
 ## 用到的别人的东西
 

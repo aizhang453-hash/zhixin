@@ -85,7 +85,8 @@
       ]
     },
     "win": {
-      "target": "zip"
+      "target": "zip",
+      "artifactName": "${productName}-${version}-win-${arch}.${ext}"
     },
     "icon": "build/icon.png"
   },

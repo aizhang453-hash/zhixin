@@ -24,6 +24,8 @@ const { createPasswords } = require('./passwords.js');
 const chrome = require('./chrome.js');
 const { createDanger } = require('./danger.js');
 const { createUpdater } = require('./updater.js');
+// 旧版本换上新的之前试开一下新的 (updater-win.js canRun): 能跑到这里就是打得开, 马上退出, 不碰设置、不开窗口
+if (process.argv.includes(require('./updater-win.js').CAN_RUN)) process.exit(0);
 const { createTranslator } = require('./translate.js');
 const { createDuckMail } = require('./duckmail.js');
 const { createTurtle, ytVideo, isYouTube, watchUrl } = require('./turtle.js');
@@ -3825,12 +3827,15 @@ app.whenReady().then(() => {
   });
   // 自动更新: 打包好的程序才查 (测试、开发时不查); 打开半分钟后查一次, 以后每 6 小时查一次
   let updater = null;
-  if (!SHOT && app.isPackaged && mac) {
+  if (!SHOT && app.isPackaged && (mac || process.platform === 'win32')) {
+    const exe = app.getPath('exe');
     updater = createUpdater({
       fetch: (u, o) => net.fetch(u, o),
       version: app.getVersion(),
-      appPath: path.resolve(app.getPath('exe'), '..', '..', '..'),
-      tmpDir: path.join(ud, 'update'),
+      appPath: mac ? path.resolve(exe, '..', '..', '..') : path.dirname(exe),
+      // Windows 上放在程序自己的文件夹里: 在同一个盘上, 换的时候只是改名, 一下就好
+      tmpDir: mac ? path.join(ud, 'update') : path.join(path.dirname(exe), '.zhixin-update'),
+      badFile: path.join(ud, 'update-bad.json'),
     });
     const check = () => updater.check().catch(() => {});
     setTimeout(check, 30 * 1000);
