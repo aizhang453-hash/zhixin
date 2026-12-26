@@ -3,7 +3,7 @@
 // 测试模式里换成假装的焦点: 自己记着哪个窗口、哪个网页「有焦点」, 照样发 focus / blur 事件;
 // 网页里面用 Chromium 的焦点模拟 (开发者工具的 Emulation.setFocusEmulationEnabled):
 // 只有「有焦点」的那个网页当自己有焦点, 换走了就跟真的一样失去焦点 (框里的 blur 照样发)。
-const { app, BrowserWindow, webContents } = require('electron');
+const { app, BrowserWindow, webContents, desktopCapturer } = require('electron');
 
 let curWin = null; // 假装有焦点的窗口
 let curWc = null; // 假装有焦点的网页 (工具栏、标签、小框都算)
@@ -60,6 +60,20 @@ function ownerOf(wc) {
   }
 }
 
+// Windows 上把窗口排到最后面: 没有「压低一层」, setAlwaysOnTop 不管写第几层都是置顶 (反而盖住用户的窗口)。
+// 找到排在最后面的那个窗口, 放到它上面一格 (不抢键盘)
+async function toBack(win) {
+  try {
+    const list = await desktopCapturer.getSources({ types: ['window'], thumbnailSize: { width: 0, height: 0 } });
+    if (!alive(win)) return;
+    const mine = new Set(BrowserWindow.getAllWindows().map((w) => w.getMediaSourceId()));
+    const last = list.filter((s) => !mine.has(s.id)).at(-1);
+    if (last) win.moveAbove(last.id);
+  } catch {
+    // 那个窗口刚好关了: 就留在原来的地方
+  }
+}
+
 function install() {
   const P = BrowserWindow.prototype;
   P.show = function show() {
@@ -93,8 +107,17 @@ function install() {
     });
   });
   app.on('browser-window-created', (_e, win) => {
-    // 放在所有普通窗口后面 (比普通窗口低一层), 不会盖住用户正在用的窗口; 截图照样能截
-    win.setAlwaysOnTop(true, 'normal', -1);
+    // 放在所有普通窗口后面, 不会盖住用户正在用的窗口; 截图照样能截
+    if (process.platform === 'win32') {
+      win.setFocusable(false); // 系统也不让它到前面 (崩了的网页重新加载时, 内核会去提窗口, 见 main.js loadInFront)
+      win.on('show', () => toBack(win));
+      // 真的跑到最前面时系统发 WM_ACTIVATE (0x0006), 不是 0 就是被提到前面了 (Windows 上没有 did-become-active)
+      win.hookWindowMessage(0x0006, (w) => {
+        if (!w.readUInt16LE(0)) return;
+        module.exports.activated++;
+        console.log('[前面] 测试窗口到了最前面');
+      });
+    } else win.setAlwaysOnTop(true, 'normal', -1); // 比普通窗口低一层
     win.once('closed', () => {
       const i = stack.indexOf(win);
       if (i >= 0) stack.splice(i, 1);

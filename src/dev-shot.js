@@ -855,8 +855,8 @@ module.exports = async function shoot(dir, ctx, f) {
     check('Ctrl+Tab 到第 1 个', where() === 1);
     await key('Tab', ['control', 'shift']);
     check('Ctrl+Shift+Tab 到第 3 个', where() === 3);
-    await key('2', ['meta']);
-    check('Cmd+2 到第 2 个', where() === 2);
+    await key('2', [process.platform === 'darwin' ? 'meta' : 'control']);
+    check('Cmd+2 (Windows 上是 Ctrl+2) 到第 2 个', where() === 2);
 
     // ---- 拖动换位置: 把第 1 个拖到最后 ----
     const [a, b, c] = ctx.tabs.map((t) => t.id);
@@ -3513,8 +3513,13 @@ out.onclick = () => postMessage({ removeUserData: true }, location.origin);
       const ev = { preventDefault() {} };
       const urlNow = () => f.pageOf(ctx).getURL();
 
-      check('苹果菜单里有设为默认浏览器 (测试时不点, 不然真的改了)', Menu.getApplicationMenu().items[0].submenu.items
-        .some((i) => i.id === 'setDefault' && i.label === T.setDefault) && f.isDefault() === false);
+      if (process.platform === 'darwin') {
+        check('苹果菜单里有设为默认浏览器 (测试时不点, 不然真的改了)', Menu.getApplicationMenu().items[0].submenu.items
+          .some((i) => i.id === 'setDefault' && i.label === T.setDefault) && f.isDefault() === false);
+      } else {
+        check('Windows 上还不能设为默认浏览器: 菜单里没有, 也没真的改了', !Menu.getApplicationMenu().items
+          .some((m) => m.submenu?.items.some((i) => i.id === 'setDefault')) && f.isDefault() === false);
+      }
 
       f.openPrivate(pb + '/private');
       await wait(300);
@@ -3581,6 +3586,26 @@ out.onclick = () => postMessage({ removeUserData: true }, location.origin);
       wc.navigationHistory.goBack();
       await settle();
       check('后退回到前一个网页', wc.getURL() === pb + '/a');
+      if (process.platform !== 'darwin') {
+        // 知新不在前面 (这里让另一个窗口在前面) 时崩了: 先不加载, 不然窗口会抢到最前面; 切回来再换成提示页
+        f.openPrivate(pb + '/private');
+        await wait(300);
+        const other = [...f.windows.values()].find((c) => c.private);
+        await settle(other);
+        other.win.focus();
+        wc.forcefullyCrashRenderer();
+        win.webContents.forcefullyCrashRenderer();
+        await wait(1500);
+        const waited = wc.isCrashed() && win.webContents.isCrashed();
+        win.focus();
+        await wait(800);
+        await settle();
+        check('Windows 上不在前面时崩了: 等切回来才换成提示页, 工具栏也回来了', waited && urlOf(t).startsWith('error.html?code=crash')
+          && (await bar('addr.value')) === pb + '/a', `${waited} ${urlOf(t).slice(0, 30)}`);
+        other.win.close();
+        await wait(600);
+        win.focus();
+      }
       wc.loadFile(path.join(__dirname, 'ui', 'error.html'), { query: { code: 'oom', url: pb + '/big' } });
       await settle();
       check('内存不够的提示', (await wc.executeJavaScript('document.body.innerText')).includes(T.oom));
@@ -3608,13 +3633,22 @@ out.onclick = () => postMessage({ removeUserData: true }, location.origin);
       // 真的弹出来的样子; 网页自己好了, 框就收起来
       f.commands.reload(ctx);
       await settle();
+      // Windows 上真的框一收起来, 系统就把窗口提到最前面 (抢用户的窗口): 换成假的, 照样听 signal 收起来
+      let boxOpen = null;
+      if (process.platform === 'win32') {
+        dialog.showMessageBox = (_w, o) => new Promise((_ok, no) => {
+          boxOpen = true;
+          o.signal.addEventListener('abort', () => { boxOpen = false; no(new Error('收起来了')); }, { once: true });
+        });
+      }
       wc.emit('unresponsive');
       await wait(800);
       await cap('g2-hung.png');
-      check('弹出来了', !!t.hung);
+      check('弹出来了', !!t.hung && (process.platform !== 'win32' || boxOpen));
       wc.emit('responsive');
       await wait(800);
-      check('网页好了, 框收起来了', !t.hung);
+      check('网页好了, 框收起来了', !t.hung && !boxOpen);
+      dialog.showMessageBox = realBox;
       await cap('g3-hung-gone.png');
 
       // 工具栏崩了: 自己重新加载

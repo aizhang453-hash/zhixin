@@ -48,11 +48,14 @@ test('更新: 下载、对指纹、解开、检查; 退出时换上新的', asyn
   const s = await u.check();
   assert.equal(s.version, '0.2.0');
   assert.equal(verified, '0.2.0');
-  const sleeper = spawn('/bin/sleep', ['0.3']);
-  assert.equal(u.applyOnQuit(sleeper.pid), true);
-  for (let i = 0; i < 50 && fs.readFileSync(path.join(appPath, 'v'), 'utf8') !== 'new'; i++) await new Promise((r) => setTimeout(r, 100));
-  assert.equal(fs.readFileSync(path.join(appPath, 'v'), 'utf8'), 'new');
-  assert.equal(fs.existsSync(appPath + '.old'), false);
+  // 换上新的靠 /bin/sh, Windows 上没有 (那边的自动更新也还没做), 只测上面那半
+  if (process.platform !== 'win32') {
+    const sleeper = spawn('/bin/sleep', ['0.3']);
+    assert.equal(u.applyOnQuit(sleeper.pid), true);
+    for (let i = 0; i < 50 && fs.readFileSync(path.join(appPath, 'v'), 'utf8') !== 'new'; i++) await new Promise((r) => setTimeout(r, 100));
+    assert.equal(fs.readFileSync(path.join(appPath, 'v'), 'utf8'), 'new');
+    assert.equal(fs.existsSync(appPath + '.old'), false);
+  }
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 

@@ -871,7 +871,9 @@ function wireTab(ctx, tab) {
     const url = wc.getURL();
     if (isPage(url, 'error.html')) return; // 提示页自己都开不了, 别一直试
     const code = d.reason === 'oom' ? 'oom' : 'crash';
-    wc.loadFile(path.join(UI, 'error.html'), { query: { code, url } }).catch(() => {});
+    loadInFront(ctx.win, wc, () => {
+      if (!tab.asleep) wc.loadFile(path.join(UI, 'error.html'), { query: { code, url } }).catch(() => {});
+    });
   });
 
   // 网页卡住了: 像 Chrome 那样问等一等还是退出网页; 自己好了就不问了
@@ -951,8 +953,20 @@ function closeHung(tab) {
   ac?.abort();
 }
 
+// Windows 上, 崩了的网页重新加载时内核会把整个窗口提到最前面 (Electron 的毛病)。
+// 用户正在用别的程序时先不加载, 等切回知新再加载, 不打断他; 苹果电脑上照旧马上加载
+function loadInFront(win, wc, load) {
+  if (mac || win.isDestroyed() || win.isFocused()) {
+    load();
+    return;
+  }
+  win.once('focus', () => {
+    if (!wc.isDestroyed() && wc.isCrashed()) load();
+  });
+}
+
 // 自己的页面 (工具栏、浮着的小框) 崩溃了就重新加载, 不然窗口上面一片空白; 一分钟最多三次, 免得一直崩一直加载
-function reviveOnCrash(wc, before = () => {}) {
+function reviveOnCrash(win, wc, before = () => {}) {
   const times = [];
   wc.on('render-process-gone', (_e, d) => {
     if (d.reason === 'clean-exit' || quitting || wc.isDestroyed()) return;
@@ -961,7 +975,7 @@ function reviveOnCrash(wc, before = () => {}) {
     if (times.length >= 3) return;
     times.push(now);
     before();
-    wc.reload();
+    loadInFront(win, wc, () => wc.reload());
   });
 }
 
@@ -1199,7 +1213,7 @@ function panelOf(ctx, name) {
     p.select = false;
   });
   wc.on('before-input-event', (e, input) => tabKeys(ctx, e, input));
-  reviveOnCrash(wc, () => { p.ready = false; }); // 重新加载好了 did-finish-load 再把内容发过去
+  reviveOnCrash(ctx.win, wc, () => { p.ready = false; }); // 重新加载好了 did-finish-load 再把内容发过去
   // 下载列表、书签的小框: 点到别处就收起来
   if (name === 'downloads') {
     wc.on('blur', () => {
@@ -3446,7 +3460,7 @@ function createWindow({ restore = null, priv = false, tor: isTor = false, url = 
     if (!priv) lastNormal = ctx;
     send(ctx);
   });
-  reviveOnCrash(win.webContents);
+  reviveOnCrash(win, win.webContents);
   win.webContents.on('did-finish-load', () => {
     send(ctx);
     win.webContents.send('downloads', dl.summary(dlGroup(ctx)));
