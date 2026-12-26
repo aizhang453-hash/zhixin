@@ -1,6 +1,17 @@
 # 知新 (Zhixin)
 
-自己做的浏览器。用 Electron (谷歌的 Chromium 内核) 做, 苹果电脑和 Windows 都要能用 (Windows 还没试过)。
+自己做的浏览器。用 Electron (谷歌的 Chromium 内核) 做, 苹果电脑 (M 系列芯片) 和 Windows (64 位) 都能用。
+
+## 下载
+
+在 [发布页](https://github.com/aizhang453-hash/zhixin/releases/latest) 下载: 苹果电脑用 `mac-arm64.zip`, Windows 用 `win-x64.zip`。
+
+Windows 上:
+
+- 不用安装: 把压缩包整个解压, 双击里面的 `Zhixin.exe`
+- 程序没有正式签名, 第一次打开时 Windows 可能会拦一下: 点「更多信息」, 再点「仍要运行」
+- 还不会自动更新, 出了新版要自己重新下载 (苹果版会自动更新)
+- 还不能设为默认浏览器, 也不能从 Chrome 导入密码
 
 ## 开发
 
@@ -8,9 +19,9 @@
 
 - 运行: `npm start`
 - 单元测试: `npm test`
-- 全部自动检查 (苹果电脑, 会弹窗口、截图): `BROWSER_SHOT=<放截图的文件夹> npx electron .`
+- 全部自动检查 (会开测试窗口、截图, 约 10 分钟): `BROWSER_SHOT=<放截图的文件夹> npx electron .` (Windows 上在 Git Bash 里跑)
 - 打包苹果版: `npm run mac` (在 `dist.noindex/mac-arm64/Zhixin.app`)
-- 打包 Windows 版: `npm run win`
+- 打包 Windows 版: 在 Git Bash 里 `npm run win` (在 `dist.noindex/win-unpacked/Zhixin.exe` 和 `dist.noindex/Zhixin-版本-win.zip`; 传到发布页时改名成 `Zhixin-版本-win-x64.zip`)
 - 发布苹果版 (自动更新用的 zip): `scripts/release-mac.sh`, 把 `dist.noindex/Zhixin-版本-mac-arm64.zip` 传到 GitHub 发布页
 
 ## 用到的别人的东西
